@@ -713,6 +713,71 @@ def chunk_list(lst, size):
         yield lst[i:i + size]
 
 
+# ------------------------------------------------------------
+# ADAPTIVE BATCHING (by text length)
+#
+# Short answers are grouped into large batches (up to max_rows),
+# long answers into small batches (but never fewer than
+# min_rows rows, unless max_rows itself is smaller).
+#
+# A batch is closed when it already holds at least min_rows rows
+# AND either it reached max_rows OR adding the next row would
+# exceed the character budget.
+#
+# Row order is preserved, so the results stay aligned with the
+# original dataframe rows.
+# ------------------------------------------------------------
+
+ADAPTIVE_MIN_ROWS = 5
+ADAPTIVE_CHAR_BUDGET = 3000
+
+
+def adaptive_chunk_rows(
+    rows,
+    max_rows,
+    min_rows=ADAPTIVE_MIN_ROWS,
+    char_budget=ADAPTIVE_CHAR_BUDGET
+):
+
+    if max_rows <= 0:
+        max_rows = 1
+
+    min_rows = max(
+        1,
+        min(min_rows, max_rows)
+    )
+
+    batch = []
+    chars = 0
+
+    for rid, text in rows:
+
+        length = len(text)
+
+        if (
+            batch
+            and len(batch) >= min_rows
+            and (
+                len(batch) >= max_rows
+                or chars + length > char_budget
+            )
+        ):
+
+            yield batch
+
+            batch = []
+            chars = 0
+
+        batch.append(
+            (rid, text)
+        )
+
+        chars += length
+
+    if batch:
+        yield batch
+
+
 def run_ai_classification(
     client,
     model_name,
@@ -720,7 +785,8 @@ def run_ai_classification(
     col,
     allowed_short_names,
     batch_size,
-    progress_label
+    progress_label,
+    adaptive=True
 ):
 
     if col not in df.columns:
@@ -754,12 +820,23 @@ def run_ai_classification(
         text=progress_label
     )
 
-    batches = list(
-        chunk_list(
-            rows_text,
-            batch_size
+    if adaptive:
+
+        batches = list(
+            adaptive_chunk_rows(
+                rows_text,
+                batch_size
+            )
         )
-    )
+
+    else:
+
+        batches = list(
+            chunk_list(
+                rows_text,
+                batch_size
+            )
+        )
 
     for b_i, batch in enumerate(batches):
 
@@ -2314,7 +2391,8 @@ def main():
 
             api_key = None
             model_name = None
-            batch_size = 15
+            batch_size = 20
+            adaptive_batching = True
 
             if classification_mode.startswith("AI"):
 
@@ -2345,11 +2423,25 @@ def main():
                         )
                     )
 
+                adaptive_batching = st.checkbox(
+                    "Adaptive batching (by text length)",
+                    value=True,
+                    help=(
+                        "Short answers are grouped into large batches "
+                        "(up to the maximum below), long answers "
+                        "automatically into small batches of about 5-8 rows."
+                    )
+                )
+
                 batch_size = st.slider(
-                    "Batch size (rows per call)",
+                    (
+                        "Max rows per call (adaptive)"
+                        if adaptive_batching
+                        else "Batch size (rows per call)"
+                    ),
                     0,
                     50,
-                    15
+                    20 if adaptive_batching else 15
                 )
 
                 if batch_size == 0:
@@ -2741,7 +2833,8 @@ def main():
                     col,
                     included_shorts,
                     batch_size,
-                    label
+                    label,
+                    adaptive_batching
                 )
 
             except Exception as e:
