@@ -602,21 +602,37 @@ def classify_batch_with_ai(
         for rid, text in rows
     )
 
-    config = (
-        types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=batch_class_model,
-            thinking_config=types.ThinkingConfig(thinking_level="low"),
-        )
-        if model_name.startswith("gemini-4")
-        else types.GenerateContentConfig(
-            system_instruction=system_instruction,
-            response_mime_type="application/json",
-            response_schema=batch_class_model,
+    base_kwargs = dict(
+        system_instruction=system_instruction,
+        response_mime_type="application/json",
+        response_schema=batch_class_model,
+    )
+
+    if model_name.startswith("gemini-4"):
+
+        try:
+
+            config = types.GenerateContentConfig(
+                **base_kwargs,
+                thinking_config=types.ThinkingConfig(
+                    thinking_level="low"
+                ),
+            )
+
+        except Exception:
+
+            # Stara različica knjižnice google-genai:
+            # thinking_level ni podprt, zato ga preskočimo.
+            config = types.GenerateContentConfig(
+                **base_kwargs
+            )
+
+    else:
+
+        config = types.GenerateContentConfig(
+            **base_kwargs,
             temperature=0.1,
         )
-    )
 
     last_err = None
 
