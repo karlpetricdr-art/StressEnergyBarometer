@@ -476,7 +476,7 @@ def rate_sigma(sigma):
 AVAILABLE_MODELS = [
     "-- select a model --",
     "gemini-4-hydrogen",
-	"gemini-3.5-flash-lite",
+    "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
     "gemini-2.5-flash-lite",
     "gemini-3.5-flash",
@@ -488,10 +488,10 @@ AVAILABLE_MODELS = [
 
 MODEL_NOTES = {
 
-	"gemini-4-hydrogen":
+    "gemini-4-hydrogen":
         "Gemini 4 Hydrogen — fast model (free tier available) for high-throughput classification.",
-    
-	"gemini-3.5-flash-lite":
+
+    "gemini-3.5-flash-lite":
         "Fast Flash-Lite model for high-throughput classification.",
 
     "gemini-3.1-flash-lite":
@@ -616,16 +616,6 @@ def classify_batch_with_ai(
             response_schema=batch_class_model,
             temperature=0.1,
         )
-    )
-
-    last_err = None
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
-        except Exception:
-            pass
-    else:
-        config_kwargs["temperature"] = 0.1
-
-    config = types.GenerateContentConfig(**config_kwargs)
     )
 
     last_err = None
