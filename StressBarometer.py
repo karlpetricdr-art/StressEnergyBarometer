@@ -602,20 +602,21 @@ def classify_batch_with_ai(
         for rid, text in rows
     )
 
-    config_kwargs = {
-        "system_instruction": system_instruction,
-        "response_mime_type": "application/json",
-        "response_schema": batch_class_model,
-    }
-    if model_name.startswith("gemini-4"):
-        try:
-            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
-        except Exception:
-            pass
-    else:
-        config_kwargs["temperature"] = 0.1
-
-    config = types.GenerateContentConfig(**config_kwargs)
+    config = (
+        types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=batch_class_model,
+            thinking_config=types.ThinkingConfig(thinking_level="low"),
+        )
+        if model_name.startswith("gemini-4")
+        else types.GenerateContentConfig(
+            system_instruction=system_instruction,
+            response_mime_type="application/json",
+            response_schema=batch_class_model,
+            temperature=0.1,
+        )
+    )
 
     last_err = None
             config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
