@@ -616,6 +616,15 @@ def classify_batch_with_ai(
         config_kwargs["temperature"] = 0.1
 
     config = types.GenerateContentConfig(**config_kwargs)
+
+    last_err = None
+            config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_level="low")
+        except Exception:
+            pass
+    else:
+        config_kwargs["temperature"] = 0.1
+
+    config = types.GenerateContentConfig(**config_kwargs)
     )
 
     last_err = None
