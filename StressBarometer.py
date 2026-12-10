@@ -34,8 +34,10 @@ st.set_page_config(
 )
 
 
-# Keys that survive "Reset session" (the uploaded file stays loaded)
-KEEP_KEYS = {"data_file", "uploaded_file_signature"}
+# Keys that survive "Reset session".
+# The uploaded file is stored as raw bytes under "stored_file",
+# so it does not depend on the file_uploader widget state.
+KEEP_KEYS = {"stored_file"}
 
 
 def reset_app():
@@ -2448,6 +2450,42 @@ def build_analysis(
 
 
 # ============================================================
+# 15c. STORED FILE HELPERS
+#
+# The uploaded file is kept as raw bytes in session_state so
+# that it survives "Reset session" and does not depend on the
+# state of the file_uploader widget.
+# ============================================================
+
+def read_stored_dataframe(stored):
+
+    name = stored["name"].lower()
+
+    buffer = BytesIO(stored["bytes"])
+
+    if name.endswith(".xlsx"):
+
+        return pd.read_excel(
+            buffer
+        )
+
+    if name.endswith(".txt"):
+
+        return pd.read_csv(
+            buffer,
+            sep="\t",
+            engine="python",
+            on_bad_lines="skip"
+        )
+
+    return pd.read_csv(
+        buffer,
+        engine="python",
+        on_bad_lines="skip"
+    )
+
+
+# ============================================================
 # 16. MAIN STREAMLIT APPLICATION
 # ============================================================
 
@@ -2698,24 +2736,36 @@ def main():
             )
 
             # ------------------------------------------------
-            # A new/changed file drops the stored results and
+            # A newly uploaded file is copied into
+            # session_state["stored_file"]. A different file
+            # than the stored one drops the stored results and
             # requires a fresh click on Action.
+            #
+            # If the uploader is empty (e.g. after Reset), the
+            # stored file is kept untouched.
             # ------------------------------------------------
 
             if uploaded_file is not None:
 
-                file_signature = (
+                new_signature = (
                     f"{uploaded_file.name}_"
                     f"{uploaded_file.size}"
                 )
 
-                if st.session_state.get(
-                    "uploaded_file_signature"
-                ) != file_signature:
+                stored_now = st.session_state.get(
+                    "stored_file"
+                )
 
-                    st.session_state[
-                        "uploaded_file_signature"
-                    ] = file_signature
+                if (
+                    stored_now is None
+                    or stored_now["signature"] != new_signature
+                ):
+
+                    st.session_state["stored_file"] = {
+                        "name": uploaded_file.name,
+                        "signature": new_signature,
+                        "bytes": uploaded_file.getvalue()
+                    }
 
                     st.session_state[
                         "analysis_triggered"
@@ -2726,9 +2776,38 @@ def main():
                         None
                     )
 
+            stored_file = st.session_state.get(
+                "stored_file"
+            )
+
+            has_file = stored_file is not None
+
+            if has_file:
+
                 st.success(
-                    f"Loaded: {uploaded_file.name}"
+                    f"Loaded: {stored_file['name']}"
                 )
+
+                if st.button(
+                    "🗑️ Remove file",
+                    use_container_width=True
+                ):
+
+                    st.session_state.pop(
+                        "stored_file",
+                        None
+                    )
+
+                    st.session_state.pop(
+                        "analysis_cache",
+                        None
+                    )
+
+                    st.session_state[
+                        "analysis_triggered"
+                    ] = False
+
+                    st.rerun()
 
             else:
 
@@ -2747,7 +2826,7 @@ def main():
                     "▶️ Action — Run analysis",
                     use_container_width=True,
                     type="primary",
-                    disabled=(uploaded_file is None)
+                    disabled=(not has_file)
                 )
 
             if run_clicked:
@@ -2764,7 +2843,7 @@ def main():
                 )
 
             if (
-                uploaded_file is not None
+                has_file
                 and not st.session_state.get(
                     "analysis_triggered",
                     False
@@ -2780,7 +2859,7 @@ def main():
     # FILE CHECK
     # --------------------------------------------------------
 
-    if not uploaded_file:
+    if not has_file:
 
         st.info(
             "📁 Upload a file in the central control panel to start the analysis.",
@@ -2840,37 +2919,14 @@ def main():
             return
 
     # --------------------------------------------------------
-    # READ DATA
+    # READ DATA (from the stored copy of the file)
     # --------------------------------------------------------
 
     try:
 
-        if uploaded_file.name.lower().endswith(
-            ".xlsx"
-        ):
-
-            df = pd.read_excel(
-                uploaded_file
-            )
-
-        elif uploaded_file.name.lower().endswith(
-            ".txt"
-        ):
-
-            df = pd.read_csv(
-                uploaded_file,
-                sep="\t",
-                engine="python",
-                on_bad_lines="skip"
-            )
-
-        else:
-
-            df = pd.read_csv(
-                uploaded_file,
-                engine="python",
-                on_bad_lines="skip"
-            )
+        df = read_stored_dataframe(
+            stored_file
+        )
 
     except Exception as e:
 
