@@ -34,9 +34,15 @@ st.set_page_config(
 )
 
 
+# Keys that survive "Reset session" (the uploaded file stays loaded)
+KEEP_KEYS = {"data_file", "uploaded_file_signature"}
+
+
 def reset_app():
     for key in list(st.session_state.keys()):
-        del st.session_state[key]
+        if key not in KEEP_KEYS:
+            del st.session_state[key]
+    st.session_state["analysis_triggered"] = False
     st.rerun()
 
 
@@ -2307,6 +2313,141 @@ p {{
 
 
 # ============================================================
+# 15b. CLASSIFICATION RUNNER
+#
+# This is the ONLY place where the AI model is called.
+# It runs exclusively after a click on the Action button.
+# ============================================================
+
+def build_analysis(
+    df,
+    classification_mode,
+    api_key,
+    model_name,
+    col_pf,
+    col_sf,
+    col_pr,
+    included_shorts,
+    batch_size,
+    adaptive_batching
+):
+
+    analysis = {}
+
+    roles = [
+        (
+            "PF",
+            col_pf,
+            "🔵 Classifying positive factors ..."
+        ),
+        (
+            "SF",
+            col_sf,
+            "🔴 Classifying stress-related factors ..."
+        ),
+        (
+            "PR",
+            col_pr,
+            "🟢 Classifying suggestions ..."
+        )
+    ]
+
+    use_ai = classification_mode.startswith("AI")
+
+    client = None
+
+    if use_ai:
+
+        try:
+
+            client = get_client(
+                api_key
+            )
+
+        except Exception as e:
+
+            st.error(
+                f"Could not initialize Google AI client: {e}"
+            )
+
+            return None
+
+    for role, col, label in roles:
+
+        try:
+
+            if use_ai:
+
+                (
+                    cls,
+                    per_row,
+                    per_row_items
+                ) = run_ai_classification(
+                    client,
+                    model_name,
+                    df,
+                    col,
+                    included_shorts,
+                    batch_size,
+                    label,
+                    adaptive_batching
+                )
+
+            else:
+
+                (
+                    cls,
+                    per_row,
+                    per_row_items
+                ) = run_offline_classification(
+                    df,
+                    col,
+                    included_shorts
+                )
+
+        except Exception as e:
+
+            st.error(
+                f"Classification error for {role}: {e}"
+            )
+
+            cls = []
+            per_row = []
+            per_row_items = []
+
+        # ----------------------------------------------------
+        # Preserve original dataframe row IDs for network
+        # ----------------------------------------------------
+
+        items_by_original_row = {}
+
+        non_empty_index = [
+            i
+            for i, _ in df[col].dropna().items()
+        ]
+
+        for index, items in zip(
+            non_empty_index,
+            per_row_items
+        ):
+
+            items_by_original_row[
+                index
+            ] = items
+
+        analysis[role] = {
+            "classified": cls,
+            "per_row": per_row,
+            "per_row_items": per_row_items,
+            "items_by_original_row":
+                items_by_original_row,
+            "col_name": col
+        }
+
+    return analysis
+
+
+# ============================================================
 # 16. MAIN STREAMLIT APPLICATION
 # ============================================================
 
@@ -2552,13 +2693,13 @@ def main():
                     "txt",
                     "csv",
                     "xlsx"
-                ]
+                ],
+                key="data_file"
             )
 
             # ------------------------------------------------
-            # Reset the "run" trigger whenever a new/changed
-            # file is uploaded, so the user has to press
-            # Action again before the analysis (re)starts.
+            # A new/changed file drops the stored results and
+            # requires a fresh click on Action.
             # ------------------------------------------------
 
             if uploaded_file is not None:
@@ -2580,6 +2721,11 @@ def main():
                         "analysis_triggered"
                     ] = False
 
+                    st.session_state.pop(
+                        "analysis_cache",
+                        None
+                    )
+
                 st.success(
                     f"Loaded: {uploaded_file.name}"
                 )
@@ -2589,6 +2735,11 @@ def main():
                 st.session_state[
                     "analysis_triggered"
                 ] = False
+
+                st.session_state.pop(
+                    "analysis_cache",
+                    None
+                )
 
             with st.container(key="action_btn_container"):
 
@@ -2604,6 +2755,13 @@ def main():
                 st.session_state[
                     "analysis_triggered"
                 ] = True
+
+                # A click on Action always forces a fresh
+                # classification (stored results are dropped).
+                st.session_state.pop(
+                    "analysis_cache",
+                    None
+                )
 
             if (
                 uploaded_file is not None
@@ -2655,9 +2813,14 @@ def main():
 
     # --------------------------------------------------------
     # AI SETTINGS CHECK
+    # (only when a new classification is actually about to run)
     # --------------------------------------------------------
 
-    if classification_mode.startswith("AI"):
+    needs_classification = (
+        st.session_state.get("analysis_cache") is None
+    )
+
+    if needs_classification and classification_mode.startswith("AI"):
 
         if not api_key:
 
@@ -2749,9 +2912,6 @@ def main():
             "### 🧩 Column selection"
         )
 
-        # IMPORTANT:
-        # All three labels are now fully English.
-
         col_pf = st.selectbox(
             "Positive factors (PF)",
             target_cols,
@@ -2777,164 +2937,78 @@ def main():
         )
 
     # ========================================================
-    # CLASSIFICATION
+    # CLASSIFICATION (manual: only after a click on Action)
+    #
+    # Stored results are ALWAYS reused on reruns. Changing the
+    # model, columns, units, batch size, visualization settings,
+    # N, weighting etc. never calls the AI model by itself.
     # ========================================================
 
-    analysis = {}
+    current_settings = (
+        classification_mode,
+        model_name,
+        col_pf,
+        col_sf,
+        col_pr,
+        tuple(included_shorts),
+        batch_size,
+        adaptive_batching
+    )
 
-    if classification_mode.startswith("AI"):
+    cached = st.session_state.get(
+        "analysis_cache"
+    )
 
-        try:
+    if cached is not None:
 
-            client = get_client(
-                api_key
+        analysis = cached["analysis"]
+
+        run_settings = cached["settings"]
+
+        if run_settings != current_settings:
+
+            st.warning(
+                "⚠️ Model, column, unit or batch settings have changed "
+                "since the last run. The results below are from the "
+                "previous run. Click **Action** to classify again "
+                "with the new settings."
             )
 
-        except Exception as e:
+        else:
 
-            st.error(
-                f"Could not initialize Google AI client: {e}"
+            st.caption(
+                "♻️ Showing stored classification results "
+                "(no API calls). Click **Action** to classify again."
             )
-
-            return
-
-        for role, col, label in [
-
-            (
-                "PF",
-                col_pf,
-                "🔵 Classifying positive factors ..."
-            ),
-
-            (
-                "SF",
-                col_sf,
-                "🔴 Classifying stress-related factors ..."
-            ),
-
-            (
-                "PR",
-                col_pr,
-                "🟢 Classifying suggestions ..."
-            )
-
-        ]:
-
-            try:
-
-                (
-                    cls,
-                    per_row,
-                    per_row_items
-                ) = run_ai_classification(
-                    client,
-                    model_name,
-                    df,
-                    col,
-                    included_shorts,
-                    batch_size,
-                    label,
-                    adaptive_batching
-                )
-
-            except Exception as e:
-
-                st.error(
-                    f"Classification error for {role}: {e}"
-                )
-
-                cls = []
-                per_row = []
-                per_row_items = []
-
-            # ------------------------------------------------
-            # Preserve original dataframe row IDs for network
-            # ------------------------------------------------
-
-            items_by_original_row = {}
-
-            non_empty_rows = [
-                (i, str(v))
-                for i, v in df[col].dropna().items()
-            ]
-
-            for index, items in zip(
-                [i for i, _ in non_empty_rows],
-                per_row_items
-            ):
-
-                items_by_original_row[
-                    index
-                ] = items
-
-            analysis[role] = {
-                "classified": cls,
-                "per_row": per_row,
-                "per_row_items": per_row_items,
-                "items_by_original_row":
-                    items_by_original_row,
-                "col_name": col
-            }
 
     else:
 
-        for role, col in [
-            ("PF", col_pf),
-            ("SF", col_sf),
-            ("PR", col_pr)
-        ]:
+        analysis = build_analysis(
+            df,
+            classification_mode,
+            api_key,
+            model_name,
+            col_pf,
+            col_sf,
+            col_pr,
+            included_shorts,
+            batch_size,
+            adaptive_batching
+        )
 
-            try:
+        if analysis is None:
+            return
 
-                (
-                    cls,
-                    per_row,
-                    per_row_items
-                ) = run_offline_classification(
-                    df,
-                    col,
-                    included_shorts
-                )
+        run_settings = current_settings
 
-            except Exception as e:
+        st.session_state["analysis_cache"] = {
+            "settings": current_settings,
+            "analysis": analysis
+        }
 
-                st.error(
-                    f"Offline classification error "
-                    f"for {role}: {e}"
-                )
-
-                cls = []
-                per_row = []
-                per_row_items = []
-
-            # ------------------------------------------------
-            # Preserve original dataframe row IDs for network
-            # ------------------------------------------------
-
-            items_by_original_row = {}
-
-            non_empty_rows = [
-                (i, v)
-                for i, v in df[col].dropna().items()
-            ]
-
-            for index, items in zip(
-                [i for i, _ in non_empty_rows],
-                per_row_items
-            ):
-
-                items_by_original_row[
-                    index
-                ] = items
-
-            analysis[role] = {
-                "classified": cls,
-                "per_row": per_row,
-                "per_row_items": per_row_items,
-                "items_by_original_row":
-                    items_by_original_row,
-                "col_name": col
-            }
+    # Mode and model that were actually used for the results
+    run_mode = run_settings[0]
+    run_model = run_settings[1]
 
     # ========================================================
     # GLOBAL CALCULATION
@@ -3008,6 +3082,11 @@ def main():
             sigma_total / 90.0,
             1.0
         )
+    )
+
+    st.caption(
+        f"Results computed with: "
+        f"{run_model or 'Offline dictionary'}"
     )
 
     # ========================================================
@@ -3261,11 +3340,6 @@ def main():
 
     if interactive_network_html is not None:
 
-        # ----------------------------------------------------
-        # IMPORTANT:
-        # PyVis provides real mouse-dragging of nodes.
-        # ----------------------------------------------------
-
         components.html(
             interactive_network_html,
             height=750,
@@ -3415,8 +3489,8 @@ def main():
 
     html_report = build_report_html(
         report_title,
-        model_name,
-        classification_mode,
+        run_model,
+        run_mode,
         sigma_total,
         W_EU,
         eta,
