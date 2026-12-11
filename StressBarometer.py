@@ -1159,7 +1159,7 @@ def compute_category_sigmas(
     sigma_total_argument,
     is_summary,
     active_categories,
-    use_adjustment=False
+    use_unit_weights=False
 ):
 
     raw_scores = {}
@@ -1178,7 +1178,7 @@ def compute_category_sigmas(
             category
         ]["F"]
 
-        if use_adjustment and is_summary and f_sf > 0:
+        if is_summary and f_sf > 0:
 
             f_pr = min(
                 f_pr,
@@ -1191,7 +1191,7 @@ def compute_category_sigmas(
             f_pf
         )
 
-        if use_adjustment:
+        if use_unit_weights:
 
             bonus = (
                 1.15
@@ -1333,7 +1333,8 @@ def normalize_network_phrase(phrase):
 
 def build_network_data(
     analysis,
-    max_nodes=25
+    max_nodes=25,
+    use_unit_weights=False
 ):
 
     """
@@ -1390,13 +1391,11 @@ def build_network_data(
 
                 node_data[key]["categories"][category] += 1
 
-                node_data[key]["criticality"] += (
-                    ROLE_CRITICALITY[role]
-                    * SLOPE_WEIGHTS.get(
-                        category,
-                        1.0
-                    )
-                )
+                criticality = ROLE_CRITICALITY[role]
+                if use_unit_weights:
+                    criticality *= SLOPE_WEIGHTS.get(category, 1.0)
+
+                node_data[key]["criticality"] += criticality
 
                 row_documents[original_row].add(
                     key
@@ -1827,9 +1826,7 @@ def build_pyvis_network(graph):
             f"Occurrences: "
             f"{data['count']}<br>"
             f"Criticality: "
-            f"{criticality:.2f}<br>"
-            f"Slope weight: "
-            f"{SLOPE_WEIGHTS.get(category, 1.0):.2f}"
+            f"{criticality:.2f}"
         )
 
         net.add_node(
@@ -2698,15 +2695,12 @@ def main():
             )
 
             calc_label = st.radio(
-                "Calculation formula",
-                [
-                    "Original formula (no adjustment)",
-                    "With adjustment (PR ≤ 1.5·SF, slope weights, social bonus)"
-                ],
+                "Unit weighting",
+                ["Without unit weights", "With unit weights and Social bonus"],
                 index=0
             )
 
-            use_adjustment = calc_label.startswith("With adjustment")
+            use_unit_weights = calc_label == "With unit weights and Social bonus"
 
             st.divider()
 
@@ -3103,7 +3097,7 @@ def main():
         n_input
     )
 
-    if use_adjustment and is_summary:
+    if is_summary:
 
         f_pr_agg = min(
             f_pr_agg,
@@ -3206,7 +3200,7 @@ def main():
         sig_total_arg,
         is_summary,
         active_categories,
-        use_adjustment
+        use_unit_weights
     )
 
     rows = []
@@ -3398,7 +3392,8 @@ def main():
 
     graph = build_network_data(
         analysis,
-        network_nodes
+        network_nodes,
+        use_unit_weights=use_unit_weights
     )
 
     network_fig = build_plotly_network(
@@ -3422,7 +3417,7 @@ def main():
         )
 
         st.caption(
-            "Node size = criticality. "
+            f"{calc_label}. Node size = criticality. "
             "Strong links are thick solid lines, "
             "moderate links are thinner solid lines, "
             "and weak links are dashed. "
@@ -3559,7 +3554,7 @@ def main():
     )
 
     report_title = (
-        "Stress degree and kcal analysis PRO — Report"
+        f"Stress degree and kcal analysis PRO — Report ({calc_label})"
     )
 
     html_report = build_report_html(
@@ -3595,7 +3590,7 @@ def main():
                     "Stress-related expressions receive "
                     "the highest role weight, followed by "
                     "suggestions/opinions and positive factors. "
-                    "Scientific unit slope weights are also applied. "
+                    f"Network unit weights: {'on' if use_unit_weights else 'off'}. "
                     "The interactive application network allows "
                     "nodes to be freely repositioned with the mouse."
                 )
