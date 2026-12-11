@@ -1178,14 +1178,7 @@ def compute_category_sigmas(
             category
         ]["F"]
 
-        # The PR <= 1.5 * SF limit is NOT part of the original
-        # formula (Petrič, 2025). It is applied only in the
-        # optional "with adjustment" mode.
-        if (
-            use_adjustment
-            and is_summary
-            and f_sf > 0
-        ):
+        if use_adjustment and is_summary and f_sf > 0:
 
             f_pr = min(
                 f_pr,
@@ -1214,7 +1207,6 @@ def compute_category_sigmas(
 
         else:
 
-            # Original formula: no slope weights, no bonus
             weighted_score = argument
 
         raw_scores[category] = (
@@ -2711,15 +2703,7 @@ def main():
                     "Original formula (no adjustment)",
                     "With adjustment (PR ≤ 1.5·SF, slope weights, social bonus)"
                 ],
-                index=0,
-                help=(
-                    "Original formula: as in Petrič (2025), "
-                    "DOI 10.2478/eras-2025-0003 — no PR ≤ 1.5·SF "
-                    "limit, no slope weights, no social bonus. "
-                    "With adjustment: the PR limit (when the file "
-                    "contains a summary), slope weights and the "
-                    "social unit bonus (x1.15) are applied."
-                )
+                index=0
             )
 
             use_adjustment = calc_label.startswith("With adjustment")
@@ -3119,8 +3103,6 @@ def main():
         n_input
     )
 
-    # The PR <= 1.5 * SF limit is not part of the original
-    # formula (Petrič, 2025); applied only with adjustment.
     if use_adjustment and is_summary:
 
         f_pr_agg = min(
