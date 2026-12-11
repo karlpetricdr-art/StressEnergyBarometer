@@ -1158,7 +1158,8 @@ def compute_category_sigmas(
     factors_pr,
     sigma_total_argument,
     is_summary,
-    active_categories
+    active_categories,
+    use_adjustment=False
 ):
 
     raw_scores = {}
@@ -1177,7 +1178,14 @@ def compute_category_sigmas(
             category
         ]["F"]
 
-        if is_summary and f_sf > 0:
+        # The PR <= 1.5 * SF limit is NOT part of the original
+        # formula (Petrič, 2025). It is applied only in the
+        # optional "with adjustment" mode.
+        if (
+            use_adjustment
+            and is_summary
+            and f_sf > 0
+        ):
 
             f_pr = min(
                 f_pr,
@@ -1190,17 +1198,24 @@ def compute_category_sigmas(
             f_pf
         )
 
-        bonus = (
-            1.15
-            if category == "Social unit"
-            else 1.0
-        )
+        if use_adjustment:
 
-        weighted_score = (
-            argument
-            * SLOPE_WEIGHTS[category]
-            * bonus
-        )
+            bonus = (
+                1.15
+                if category == "Social unit"
+                else 1.0
+            )
+
+            weighted_score = (
+                argument
+                * SLOPE_WEIGHTS[category]
+                * bonus
+            )
+
+        else:
+
+            # Original formula: no slope weights, no bonus
+            weighted_score = argument
 
         raw_scores[category] = (
             weighted_score
@@ -2486,6 +2501,80 @@ def read_stored_dataframe(stored):
 
 
 # ============================================================
+# 15d. CALCULATION FORMULA TEXT FOR THE REPORT
+# ============================================================
+
+def build_formula_text(use_adjustment, is_summary):
+
+    lines = [
+        "Source: Karl Petrič, Gaining Knowledge through "
+        "Understanding Distress and Positive Factors in Social "
+        "Environments, European Review of Applied Sociology, "
+        "18(30), 2025, 26-49. DOI: 10.2478/eras-2025-0003",
+        "",
+        "Level 1 - density and complexity of opinions:",
+        "  ρo = fo / No  (density of opinions per person)",
+        "  Co = fo / fr  (complexity of opinions; fr = number of "
+        "different opinions)",
+        "",
+        "Level 2 - real factor (theoretical density ρt = 10, "
+        "theoretical complexity Ct = 1):",
+        "  Fo = (Co · ρo) / (Ct · ρt)",
+        "  calculated separately for SF (stress factors), "
+        "PF (positive factors) and PR (suggestions).",
+        "",
+        "Level 3 - stress power in stress degrees (°S):",
+        "  σ = arcsin √( F_SF · F_PR / F_PF )",
+        "",
+        "Energy and efficiency (WI = 2500 Kcal, σW = 90 °S):",
+        "  W_EU = W_I − (W_I · σ / σW)",
+        "  η = (W_EU / W_I) · 100 %",
+        "  Energy loss = W_I − W_EU",
+        "",
+        "Rating scale (°S): 0-15.04 Very low; 15.05-30.04 Low; "
+        "30.05-45.04 Medium; 45.05-60.04 Higher; "
+        "60.05-75.04 High; 75.05-90 Very high.",
+        ""
+    ]
+
+    if use_adjustment:
+
+        lines.append(
+            "Calculation mode used: WITH ADJUSTMENT "
+            "(not part of the original formula)."
+        )
+
+        if is_summary:
+
+            lines.append(
+                "  - PR is limited to PR ≤ 1.5 · SF."
+            )
+
+        lines.append(
+            "  - In the breakdown by unit, slope weights and a "
+            "×1.15 bonus for the Social unit are applied."
+        )
+
+    else:
+
+        lines.append(
+            "Calculation mode used: ORIGINAL FORMULA "
+            "(no adjustment)."
+        )
+
+        lines.append(
+            "  - No PR ≤ 1.5 · SF limit is applied."
+        )
+
+        lines.append(
+            "  - In the breakdown by unit, no slope weights and "
+            "no bonus are applied."
+        )
+
+    return "\n".join(lines)
+
+
+# ============================================================
 # 16. MAIN STREAMLIT APPLICATION
 # ============================================================
 
@@ -2689,6 +2778,25 @@ def main():
                 if "Volume" in weighting_label
                 else "concentration"
             )
+
+            calc_label = st.radio(
+                "Calculation formula",
+                [
+                    "Original formula (no adjustment)",
+                    "With adjustment (PR ≤ 1.5·SF, slope weights, social bonus)"
+                ],
+                index=0,
+                help=(
+                    "Original formula: as in Petrič (2025), "
+                    "DOI 10.2478/eras-2025-0003 — no PR ≤ 1.5·SF "
+                    "limit, no slope weights, no social bonus. "
+                    "With adjustment: the PR limit (when the file "
+                    "contains a summary), slope weights and the "
+                    "social unit bonus (x1.15) are applied."
+                )
+            )
+
+            use_adjustment = calc_label.startswith("With adjustment")
 
             st.divider()
 
@@ -3085,7 +3193,9 @@ def main():
         n_input
     )
 
-    if is_summary:
+    # The PR <= 1.5 * SF limit is not part of the original
+    # formula (Petrič, 2025); applied only with adjustment.
+    if use_adjustment and is_summary:
 
         f_pr_agg = min(
             f_pr_agg,
@@ -3145,6 +3255,15 @@ def main():
         f"{run_model or 'Offline dictionary'}"
     )
 
+    st.caption(
+        "Formula: "
+        + (
+            "with adjustment"
+            if use_adjustment
+            else "original (Petrič, 2025 — no adjustment)"
+        )
+    )
+
     # ========================================================
     # BREAKDOWN BY UNIT
     # ========================================================
@@ -3187,7 +3306,8 @@ def main():
         f_pr_cat,
         sig_total_arg,
         is_summary,
-        active_categories
+        active_categories,
+        use_adjustment
     )
 
     rows = []
@@ -3558,6 +3678,13 @@ def main():
         network_fig,
         net_df,
         text_sections=[
+            (
+                "Calculation formula / Formula izračuna",
+                build_formula_text(
+                    use_adjustment,
+                    is_summary
+                )
+            ),
             (
                 "Method",
                 (
