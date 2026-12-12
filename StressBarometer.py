@@ -2720,39 +2720,14 @@ def main():
                 value=210
             )
 
-            is_summary = st.checkbox(
-                "The file contains a SUMMARY",
-                value=True
-            )
+            # No summary handling: every row is a respondent and
+            # no cap on F_PR is applied (not part of the paper).
+            is_summary = False
 
-            weighting_label = st.radio(
-                "Weighting within the unit",
-                [
-                    "Paper Eq. 3 (diversity, complement)",
-                    "Volume (frequency)",
-                    "Concentration (repeatability)"
-                ],
-                index=0
-            )
-
-            weighting_mode = (
-                "paper"
-                if "Paper" in weighting_label
-                else "volume"
-                if "Volume" in weighting_label
-                else "concentration"
-            )
-
-            unit_method_label = st.radio(
-                "Unit sigma calculation",
-                [
-                    "Independent per unit (paper Eq. 6-11)",
-                    "Shares of total (legacy)"
-                ],
-                index=0
-            )
-
-            independent_units = "Independent" in unit_method_label
+            # Method follows Petric (2025): Eq. 3 for C_E and
+            # Eq. 6-11 (independent sigma per unit).
+            weighting_mode = "paper"
+            independent_units = True
 
             calc_label = st.radio(
                 "Unit weighting",
