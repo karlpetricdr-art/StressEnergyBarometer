@@ -1064,6 +1064,12 @@ def compute_category_factors(
 
     result = {}
 
+    # Role-level totals (needed for Eq. 3 of the paper)
+    fo_all = len(classified)
+    fr_all = len(
+        set(w for w, _ in classified)
+    )
+
     for category in active_categories:
 
         words = words_by_cat.get(
@@ -1077,7 +1083,18 @@ def compute_category_factors(
             set(words)
         )
 
-        if weighting_mode == "concentration":
+        if weighting_mode == "paper":
+
+            # Petrič 2025, Eq. (3):
+            # C_E = (f_o - f_E) / (f_r - f_rE)
+            # (complexity of the opinions OUTSIDE the unit)
+            CE = (
+                (fo_all - fE) / (fr_all - frE)
+                if (fr_all - frE) > 0
+                else 0.0001
+            )
+
+        elif weighting_mode == "concentration":
 
             CE = (
                 fE / frE
@@ -1159,7 +1176,8 @@ def compute_category_sigmas(
     sigma_total_argument,
     is_summary,
     active_categories,
-    use_unit_weights=False
+    use_unit_weights=False,
+    independent=False
 ):
 
     raw_scores = {}
@@ -1218,6 +1236,33 @@ def compute_category_sigmas(
     )
 
     results = {}
+
+    if independent:
+
+        # Paper (Eq. 6-11): every unit gets its own
+        # sigma = arcsin(sqrt(F_SF * F_PR / F_PF)).
+        # Units are NOT forced to sum to the total.
+        for category in active_categories:
+
+            results[category] = {
+                "sigma": math.degrees(
+                    math.asin(
+                        math.sqrt(
+                            min(raw_scores[category], 1.0)
+                        )
+                    )
+                ),
+                "weight_share": (
+                    raw_scores[category] / total_score
+                    if total_score > 0
+                    else 0.0
+                )
+            }
+
+        return (
+            results,
+            total_score
+        )
 
     if total_score <= 0:
 
@@ -2683,16 +2728,31 @@ def main():
             weighting_label = st.radio(
                 "Weighting within the unit",
                 [
+                    "Paper Eq. 3 (diversity, complement)",
                     "Volume (frequency)",
                     "Concentration (repeatability)"
-                ]
+                ],
+                index=0
             )
 
             weighting_mode = (
-                "volume"
+                "paper"
+                if "Paper" in weighting_label
+                else "volume"
                 if "Volume" in weighting_label
                 else "concentration"
             )
+
+            unit_method_label = st.radio(
+                "Unit sigma calculation",
+                [
+                    "Independent per unit (paper Eq. 6-11)",
+                    "Shares of total (legacy)"
+                ],
+                index=0
+            )
+
+            independent_units = "Independent" in unit_method_label
 
             calc_label = st.radio(
                 "Unit weighting",
@@ -3200,7 +3260,8 @@ def main():
         sig_total_arg,
         is_summary,
         active_categories,
-        use_unit_weights
+        use_unit_weights,
+        independent_units
     )
 
     rows = []
