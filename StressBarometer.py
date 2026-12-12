@@ -3278,12 +3278,34 @@ def main():
                 "Share (%)": round(
                     data["weight_share"] * 100,
                     1
-                ),
-                "Rating": rate_sigma(
-                    data["sigma"]
                 )
             }
         )
+
+    # Diagnostics: counts and complexity per role x unit
+    diag_rows = []
+
+    for role_name, fac in (
+        ("PF", f_pf_cat),
+        ("SF", f_sf_cat),
+        ("PR", f_pr_cat)
+    ):
+
+        for cat, d_ in fac.items():
+
+            diag_rows.append(
+                {
+                    "Role": role_name,
+                    "Unit": CATEGORY_SHORT[cat],
+                    "f (all)": d_["fE"],
+                    "fr (distinct)": d_["frE"],
+                    "C_E used": round(d_["CE"], 3),
+                    "rho": round(d_["rho"], 3),
+                    "F": round(d_["F"], 4)
+                }
+            )
+
+    diag_df = pd.DataFrame(diag_rows)
 
     res_df = (
         pd.DataFrame(rows)
@@ -3300,6 +3322,9 @@ def main():
     st.markdown(
         "### Distribution by Scientific Unit"
     )
+
+    with st.expander("Diagnostics: counts, diversity (C_E) and F per role and unit"):
+        st.dataframe(diag_df, use_container_width=True)
 
     col_left, col_right = st.columns(
         [1, 1]
