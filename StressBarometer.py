@@ -578,6 +578,16 @@ OUTPUT_TOKEN_CAP = 8192
 
 MAX_RETRIES = 2
 
+# Rate-limit / overload handling (429, 503 ...):
+# wait with growing delays (10, 20, 40, 80, 90, 90 s) or as long as
+# the API asks, then continue automatically.
+TRANSIENT_RETRIES = 6
+TRANSIENT_WAIT_CAP = 90
+
+# After the first pass, answers that are still unclassified are
+# retried automatically (with a pause) before the run ends.
+AUTO_RESUME_PASSES = 3
+
 # Reproducibility log (run log)
 APP_VERSION = "2.1-runlog"
 RUN_LOG_PATH = "run_log.jsonl"
@@ -823,6 +833,19 @@ def _call_model(
             temperature=0.1,
         )
 
+    pause = ctx.get("call_pause", 0.0) or 0.0
+
+    if pause > 0:
+
+        wait_more = pause - (
+            time.time() - ctx.get("last_call", 0.0)
+        )
+
+        if wait_more > 0:
+            time.sleep(wait_more)
+
+    ctx["last_call"] = time.time()
+
     response = client.models.generate_content(
         model=model_name,
         contents=payload,
@@ -901,6 +924,49 @@ def _call_model(
     return parsed
 
 
+def record_api_error(ctx, e):
+
+    msg = str(e)
+
+    ctx["usage"]["last_error"] = msg[:400]
+
+    log = ctx["usage"].setdefault("error_log", [])
+
+    if len(log) < 10:
+
+        log.append(
+            f"{utc_now_iso()} {msg[:200]}"
+        )
+
+
+def transient_wait_seconds(msg, n):
+
+    base = min(
+        TRANSIENT_WAIT_CAP,
+        10 * (2 ** n)
+    )
+
+    asked = 0.0
+
+    m = re.search(
+        r"retry[^0-9]{0,30}(\d+(?:\.\d+)?)\s*s",
+        msg,
+        flags=re.IGNORECASE
+    )
+
+    if m:
+
+        try:
+            asked = float(m.group(1)) + 2.0
+        except Exception:
+            asked = 0.0
+
+    return min(
+        max(base, asked),
+        120.0
+    )
+
+
 def classify_rows_resilient(
     client,
     model_name,
@@ -913,17 +979,19 @@ def classify_rows_resilient(
     Returns {row_id: items} ONLY for rows that the model actually
     answered. Rows that are missing from a response are asked
     again on their own; on a hard error the batch is split in half
-    instead of repeating the whole thing.
+    instead of repeating the whole thing. Rate-limit and overload
+    errors are waited out (growing delay) without splitting.
     """
 
     answered = {}
 
     pending = list(rows)
 
-    for attempt in range(max_retries):
+    attempt = 0
 
-        if not pending:
-            break
+    transient_attempt = 0
+
+    while pending and attempt < max_retries:
 
         try:
 
@@ -940,7 +1008,19 @@ def classify_rows_resilient(
 
         except Exception as e:
 
+            record_api_error(ctx, e)
+
             msg = str(e).lower()
+
+            compact = msg.replace(" ", "").replace("_", "")
+
+            if "perday" in compact:
+
+                raise FatalAPIError(
+                    "Daily quota of this model/API key is exhausted. "
+                    "Try again after the quota resets or choose "
+                    f"another model. ({str(e)[:200]})"
+                )
 
             if any(m in msg for m in FATAL_MARKERS):
 
@@ -948,10 +1028,34 @@ def classify_rows_resilient(
 
             if any(m in msg for m in TRANSIENT_MARKERS):
 
-                # Rate limit / overload: wait, do not split.
-                time.sleep(5 * (attempt + 1))
+                if transient_attempt >= TRANSIENT_RETRIES:
+
+                    # Give up on this batch for now; the automatic
+                    # continuation will try these rows again later.
+                    break
+
+                wait = transient_wait_seconds(
+                    str(e),
+                    transient_attempt
+                )
+
+                transient_attempt += 1
+
+                notify = ctx.get("notify")
+
+                if notify:
+
+                    notify(
+                        f"⏳ API limit or overload — waiting "
+                        f"{wait:.0f} s, then continuing automatically "
+                        f"(attempt {transient_attempt}/{TRANSIENT_RETRIES})."
+                    )
+
+                time.sleep(wait)
 
                 continue
+
+            attempt += 1
 
             if len(pending) > 1:
 
@@ -979,9 +1083,11 @@ def classify_rows_resilient(
 
                 return answered
 
-            time.sleep(1.5 * (attempt + 1))
+            time.sleep(1.5 * attempt)
 
             continue
+
+        attempt += 1
 
         pending_ids = {
             rid for rid, _ in pending
@@ -1085,7 +1191,8 @@ def run_ai_classification_merged(
     progress_label,
     adaptive=True,
     hybrid_prefilter=False,
-    ignore_cache=False
+    ignore_cache=False,
+    call_pause=0.0
 ):
 
     """
@@ -1130,7 +1237,8 @@ def run_ai_classification_merged(
         ),
         "batch_model": batch_class_model,
         "allowed_codes": allowed_codes,
-        "usage": {"in": 0, "out": 0}
+        "usage": {"in": 0, "out": 0},
+        "call_pause": call_pause
     }
 
     store = get_cache_store()
@@ -1209,97 +1317,134 @@ def run_ai_classification_merged(
 
             rid_to_key[rid] = ckey
 
-    if adaptive:
+    def make_batches(items):
 
-        batches = list(
-            adaptive_chunk_rows(
-                pending,
-                batch_size
+        if adaptive:
+
+            return list(
+                adaptive_chunk_rows(
+                    items,
+                    batch_size
+                )
             )
-        )
 
-    else:
-
-        batches = list(
+        return list(
             chunk_list(
-                pending,
+                items,
                 batch_size
             )
         )
 
-    consecutive_failures = 0
+    fatal = False
 
-    if batches:
+    if pending:
 
         progress = st.progress(
             0.0,
             text=progress_label
         )
 
+        status_box = st.empty()
+
+        ctx["notify"] = lambda m: status_box.info(m)
+
+        total_pending = len(pending)
+
         try:
 
-            for b_i, batch in enumerate(batches):
+            for pass_no in range(AUTO_RESUME_PASSES + 1):
 
-                try:
+                remaining = [
+                    (rid, text)
+                    for rid, text in pending
+                    if rid not in results
+                ]
 
-                    answered = classify_rows_resilient(
-                        client,
-                        model_name,
-                        batch,
-                        ctx
-                    )
-
-                except FatalAPIError as e:
-
-                    st.error(
-                        f"Classification stopped: {e}"
-                    )
-
+                if not remaining or fatal:
                     break
 
-                for rid, items in answered.items():
+                if pass_no > 0:
 
-                    results[rid] = items
+                    wait = min(120, 30 * pass_no)
 
-                    ckey = rid_to_key[rid]
-
-                    store[ckey] = [
-                        [p, c]
-                        for p, c in items
-                    ]
-
-                    used_keys.add(ckey)
-
-                    rid_source[rid] = "api"
-
-                    stats["api"] += 1
-
-                if answered:
-                    consecutive_failures = 0
-                else:
-                    consecutive_failures += 1
-
-                if consecutive_failures >= 3:
-
-                    st.error(
-                        "Three batches in a row failed "
-                        "(rate limit, quota or network). "
-                        "Stopping to avoid wasted calls. "
-                        "Use 'Complete missing only' later."
+                    status_box.info(
+                        f"🔁 Automatic continuation {pass_no}/"
+                        f"{AUTO_RESUME_PASSES}: {len(remaining)} answers "
+                        f"are still unclassified. Waiting {wait} s ..."
                     )
 
-                    break
+                    time.sleep(wait)
 
-                progress.progress(
-                    (b_i + 1) / max(len(batches), 1),
-                    text=progress_label
-                )
+                consecutive_failures = 0
+
+                for batch in make_batches(remaining):
+
+                    try:
+
+                        answered = classify_rows_resilient(
+                            client,
+                            model_name,
+                            batch,
+                            ctx
+                        )
+
+                    except FatalAPIError as e:
+
+                        st.error(
+                            f"Classification stopped: {e}"
+                        )
+
+                        fatal = True
+
+                        break
+
+                    for rid, items in answered.items():
+
+                        results[rid] = items
+
+                        ckey = rid_to_key[rid]
+
+                        store[ckey] = [
+                            [p, c]
+                            for p, c in items
+                        ]
+
+                        used_keys.add(ckey)
+
+                        rid_source[rid] = "api"
+
+                        stats["api"] += 1
+
+                    if answered:
+                        consecutive_failures = 0
+                    else:
+                        consecutive_failures += 1
+
+                    # Save after every batch: nothing is lost if the
+                    # browser tab or the server stops mid-run.
+                    save_cache_store(store)
+
+                    done = sum(
+                        1 for rid, _ in pending
+                        if rid in results
+                    )
+
+                    progress.progress(
+                        min(done / max(total_pending, 1), 1.0),
+                        text=progress_label
+                    )
+
+                    if consecutive_failures >= 3:
+
+                        break
 
         finally:
 
             save_cache_store(store)
 
             progress.empty()
+
+            status_box.empty()
 
     missing = Counter()
 
@@ -3946,7 +4091,8 @@ def build_analysis(
     batch_size,
     adaptive_batching,
     hybrid_prefilter=False,
-    ignore_cache=False
+    ignore_cache=False,
+    call_pause=0.0
 ):
 
     analysis = {}
@@ -4015,7 +4161,8 @@ def build_analysis(
                 "🤖 Classifying answers (positive + stress + suggestions) ...",
                 adaptive_batching,
                 hybrid_prefilter,
-                ignore_cache
+                ignore_cache,
+                call_pause
             )
 
         except Exception as e:
@@ -4025,6 +4172,9 @@ def build_analysis(
             )
 
             return None
+
+        meta["last_error"] = usage.get("last_error")
+        meta["error_log"] = usage.get("error_log", [])
 
         meta["stats"] = stats
         meta["missing"] = missing
@@ -4069,6 +4219,10 @@ def build_analysis(
                 f"{OUTPUT_TOKENS_PER_ROW} * rows_in_batch)"
             ),
             "max_retries": MAX_RETRIES,
+            "transient_retries": TRANSIENT_RETRIES,
+            "auto_resume_passes": AUTO_RESUME_PASSES,
+            "call_pause_seconds": call_pause,
+            "api_errors_during_run": meta.get("error_log", []),
             "batch_size_max_rows": batch_size,
             "adaptive_batching": adaptive_batching,
             "adaptive_min_rows": ADAPTIVE_MIN_ROWS,
@@ -4366,6 +4520,7 @@ def main():
             adaptive_batching = True
             hybrid_prefilter = False
             ignore_cache = False
+            call_pause = 0.0
 
             if classification_mode.startswith("AI"):
 
@@ -4426,9 +4581,22 @@ def main():
 
                     batch_size = 1
 
+                research_mode = st.checkbox(
+                    "Research mode (independent runs for the run log)",
+                    value=False,
+                    help=(
+                        "Forces every answer to be classified by the model: "
+                        "the stored cache is ignored and the dictionary "
+                        "pre-filter is switched off. Use it for repeated "
+                        "executions whose agreement is evaluated from the "
+                        "run log. Costs full tokens in every run."
+                    )
+                )
+
                 hybrid_prefilter = st.checkbox(
                     "Hybrid: dictionary pre-filter for one-word answers",
                     value=False,
+                    disabled=research_mode,
                     help=(
                         "Unambiguous one-word answers (dictionary root of "
                         "4+ characters) and answers without letters are "
@@ -4440,10 +4608,37 @@ def main():
                 ignore_cache = st.checkbox(
                     "Ignore stored cache (re-classify everything)",
                     value=False,
+                    disabled=research_mode,
                     help=(
                         "By default, answers that were already classified "
                         "with the same model and units are reused for free. "
                         "Tick this only to force a completely fresh run."
+                    )
+                )
+
+                if research_mode:
+
+                    hybrid_prefilter = False
+
+                    ignore_cache = True
+
+                    st.caption(
+                        "🔬 Research mode is on: cache ignored, "
+                        "pre-filter off. Every run is an independent "
+                        "model execution."
+                    )
+
+                call_pause = st.number_input(
+                    "Pause between API calls (seconds)",
+                    min_value=0.0,
+                    max_value=60.0,
+                    value=0.0,
+                    step=1.0,
+                    help=(
+                        "Keeps the run under the requests-per-minute limit "
+                        "of free API keys (e.g. 4 s ≈ 15 requests per "
+                        "minute). On rate-limit errors the app also waits "
+                        "and continues automatically."
                     )
                 )
 
@@ -4989,7 +5184,8 @@ def main():
             batch_size,
             adaptive_batching,
             hybrid_prefilter,
-            ignore_cache_effective
+            ignore_cache_effective,
+            call_pause
         )
 
         if analysis is None:
@@ -5037,6 +5233,12 @@ def main():
             "to classify only the missing answers "
             "(already classified answers are reused from the cache)."
         )
+
+        if meta.get("last_error"):
+
+            st.caption(
+                f"Last API error: {meta['last_error']}"
+            )
 
         if st.button(
             "🔁 Complete missing only",
@@ -5579,7 +5781,12 @@ def main():
     # HTML report.
     report_eval = None
 
-    if run_id:
+    removed_ids = st.session_state.setdefault(
+        "removed_run_ids",
+        set()
+    )
+
+    if run_id and run_id not in removed_ids:
 
         summary = {
             "run_id": run_id,
@@ -5699,11 +5906,27 @@ def main():
             st.warning(
                 "⚠️ Some runs reuse cached or dictionary-classified "
                 "answers (column 'source' in the expression log). "
-                "Such runs are NOT independent executions of the model. "
-                "For a repeated-execution experiment tick "
-                "'Ignore stored cache' and keep the pre-filter off. "
+                "Such runs are NOT independent executions of the model "
+                "and are excluded from the reviewer evaluation "
+                "automatically. For repeated-execution experiments "
+                "switch on **Research mode** (or tick 'Ignore stored "
+                "cache' and keep the pre-filter off) before clicking "
+                "Action. "
                 f"Affected runs: {', '.join(cached_runs)}"
             )
+
+            if st.button(
+                "🗑️ Remove these runs from the log",
+                use_container_width=True
+            ):
+
+                for r in cached_runs:
+
+                    run_logs.pop(r, None)
+
+                    removed_ids.add(r)
+
+                st.rerun()
 
         d1, d2, d3 = st.columns(3)
 
