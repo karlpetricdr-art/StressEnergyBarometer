@@ -2500,7 +2500,8 @@ def build_report_html(
     role_tree_fig,
     network_fig,
     net_df,
-    text_sections=None
+    text_sections=None,
+    run_log_sections=None
 ):
 
     generated = time.strftime(
@@ -2679,6 +2680,21 @@ def build_report_html(
                 justify="left"
             )
         )
+
+    # --------------------------------------------------------
+    # RUN LOG (reproducibility record)
+    # Items are (heading, ready-made HTML fragment).
+    # --------------------------------------------------------
+
+    if run_log_sections:
+
+        for heading, fragment in run_log_sections:
+
+            parts.append(
+                f"<h2>{html.escape(str(heading))}</h2>"
+            )
+
+            parts.append(fragment)
 
     # --------------------------------------------------------
     # COMPLETE HTML
@@ -3193,6 +3209,729 @@ def compute_interrun_agreement(runs_records):
         )
 
     return result
+
+
+# ------------------------------------------------------------
+# EVALUATION FROM THE RUN LOG (values requested by reviewers)
+#
+# Everything below is computed ONLY from the run log (expression
+# log + run summary), so the same numbers can be reproduced later
+# from the exported CSV files.
+#
+# Only INDEPENDENT model executions enter the evaluation: runs
+# that reused cached or dictionary-classified answers, runs with
+# missing answers and dictionary-only runs are excluded
+# automatically (the reason is shown).
+# ------------------------------------------------------------
+
+_T_CRIT_95 = {
+    1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447,
+    7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228, 11: 2.201, 12: 2.179,
+    13: 2.160, 14: 2.145, 15: 2.131, 16: 2.120, 17: 2.110,
+    18: 2.101, 19: 2.093, 20: 2.086, 25: 2.060, 30: 2.042
+}
+
+
+def t_critical_95(df_):
+
+    if df_ <= 0:
+        return float("nan")
+
+    keys = sorted(_T_CRIT_95)
+
+    if df_ > keys[-1]:
+        return 1.96
+
+    lower = [k for k in keys if k <= df_]
+
+    return _T_CRIT_95[lower[-1]]
+
+
+def _norm_text_cols(expr_df):
+
+    d = expr_df.copy()
+
+    for c in ("phrase", "unit", "role", "source", "run_id"):
+
+        if c in d.columns:
+
+            d[c] = d[c].fillna("").astype(str)
+
+    return d
+
+
+def classify_runs_for_evaluation(expr_df, summary_df):
+
+    """
+    Decides which runs are independent model executions.
+    Returns a DataFrame with columns:
+    run_id, model, prompt_sha256, included, reason
+    """
+
+    d = _norm_text_cols(expr_df)
+
+    sha = (
+        d.groupby("run_id")["prompt_sha256"]
+        .first()
+        .to_dict()
+        if "prompt_sha256" in d.columns
+        else {}
+    )
+
+    rows = []
+
+    for _, r in summary_df.iterrows():
+
+        rid = str(r["run_id"])
+
+        reasons = []
+
+        model = r.get("model")
+
+        if (
+            pd.isna(model)
+            or str(model).lower() in ("dictionary", "none", "")
+        ):
+            reasons.append("dictionary run (no model)")
+
+        if float(r.get("answers_cache", 0) or 0) > 0:
+            reasons.append("reused cached answers")
+
+        if float(r.get("answers_prefilter", 0) or 0) > 0:
+            reasons.append("dictionary pre-filter used")
+
+        if float(r.get("answers_missing", 0) or 0) > 0:
+            reasons.append("answers missing")
+
+        if float(r.get("answers_api", 0) or 0) <= 0:
+            reasons.append("no API answers")
+
+        rows.append(
+            {
+                "run_id": rid,
+                "model": str(model),
+                "prompt_sha256": sha.get(rid, ""),
+                "included": not reasons,
+                "reason": (
+                    "independent model execution"
+                    if not reasons
+                    else "; ".join(reasons)
+                )
+            }
+        )
+
+    return pd.DataFrame(rows)
+
+
+def _cohen_kappa(a, b):
+
+    n = len(a)
+
+    if n == 0:
+        return None
+
+    po = sum(1 for x, y in zip(a, b) if x == y) / n
+
+    ca = Counter(a)
+
+    cb = Counter(b)
+
+    pe = sum(
+        (ca[k] / n) * (cb[k] / n)
+        for k in set(ca) | set(cb)
+    )
+
+    if pe >= 1.0:
+        return 1.0 if po >= 1.0 else None
+
+    return (po - pe) / (1.0 - pe)
+
+
+def _item_pivot(expr_df, run_ids):
+
+    d = _norm_text_cols(expr_df)
+
+    d = d[
+        d["run_id"].isin(run_ids)
+        & (d["phrase"] != "")
+        & (d["unit"] != "")
+    ].copy()
+
+    d["original_row"] = d["original_row"].astype(str)
+
+    d["occ"] = d.groupby(
+        ["run_id", "role", "original_row", "phrase"]
+    ).cumcount()
+
+    pivot = d.pivot_table(
+        index=["role", "original_row", "phrase", "occ"],
+        columns="run_id",
+        values="unit",
+        aggfunc="first"
+    )
+
+    return d, pivot
+
+
+def evaluate_group(
+    expr_df,
+    summary_df,
+    run_ids,
+    reference_sigma,
+    top_n=25
+):
+
+    out = {}
+
+    run_ids = [str(r) for r in run_ids]
+
+    sm = summary_df[
+        summary_df["run_id"].astype(str).isin(run_ids)
+    ].copy()
+
+    # ----- 1. aggregate stability ---------------------------
+
+    metrics = ["sigma_total"] + [
+        c for c in sm.columns
+        if c.startswith("sigma_") and c != "sigma_total"
+    ] + [
+        "efficiency_pct",
+        "energy_loss_kcal",
+        "useful_energy_kcal",
+        "expressions_PF",
+        "expressions_SF",
+        "expressions_PR"
+    ]
+
+    metrics = [m for m in metrics if m in sm.columns]
+
+    rows = []
+
+    for m in metrics:
+
+        v = pd.to_numeric(
+            sm[m],
+            errors="coerce"
+        ).dropna()
+
+        n = len(v)
+
+        mean = float(v.mean()) if n else float("nan")
+
+        sd = float(v.std(ddof=1)) if n > 1 else float("nan")
+
+        rows.append(
+            {
+                "indicator": m,
+                "n_runs": n,
+                "mean": mean,
+                "sd_sample": sd,
+                "min": float(v.min()) if n else float("nan"),
+                "max": float(v.max()) if n else float("nan"),
+                "range": float(v.max() - v.min()) if n else float("nan"),
+                "cv_pct": (
+                    sd / mean * 100
+                    if n > 1 and mean
+                    else float("nan")
+                )
+            }
+        )
+
+    out["stability"] = pd.DataFrame(rows)
+
+    sig = pd.to_numeric(
+        sm["sigma_total"],
+        errors="coerce"
+    ).dropna()
+
+    ratings = sig.map(rate_sigma)
+
+    out["rating_counts"] = (
+        ratings.value_counts()
+        .rename_axis("rating")
+        .reset_index(name="runs")
+    )
+
+    # ----- 2. comparison with the reference -----------------
+
+    n = len(sig)
+
+    mean = float(sig.mean())
+
+    sd = float(sig.std(ddof=1)) if n > 1 else float("nan")
+
+    half = (
+        t_critical_95(n - 1) * sd / math.sqrt(n)
+        if n > 1
+        else float("nan")
+    )
+
+    diff = mean - reference_sigma
+
+    out["reference"] = pd.DataFrame(
+        [
+            ("reference overall sigma (deg S)", reference_sigma),
+            ("mean of runs (deg S)", mean),
+            ("SD of runs", sd),
+            ("95% CI of the mean, lower", mean - half),
+            ("95% CI of the mean, upper", mean + half),
+            ("difference mean - reference", diff),
+            (
+                "relative difference (% of reference)",
+                diff / reference_sigma * 100
+                if reference_sigma
+                else float("nan")
+            ),
+            ("reference above all runs", bool(reference_sigma > sig.max())),
+            ("reference below all runs", bool(reference_sigma < sig.min())),
+            ("rating of reference", rate_sigma(reference_sigma)),
+            (
+                "rating of runs",
+                ", ".join(sorted(set(ratings)))
+            ),
+        ],
+        columns=["quantity", "value"]
+    )
+
+    # ----- 3. expression-level agreement --------------------
+
+    d_items, pivot = _item_pivot(expr_df, run_ids)
+
+    total_items = len(pivot)
+
+    shared = pivot.dropna(axis=0, how="any")
+
+    agreement = {
+        "runs": len(run_ids),
+        "expressions_in_any_run": total_items,
+        "expressions_in_all_runs": len(shared),
+        "coverage_pct": (
+            len(shared) / total_items * 100
+            if total_items
+            else float("nan")
+        )
+    }
+
+    cats = sorted(
+        {
+            u for col in shared.columns
+            for u in shared[col].unique()
+        }
+    )
+
+    def _kappa_rows(frame):
+
+        return [
+            list(r)
+            for r in frame.itertuples(index=False, name=None)
+        ]
+
+    if len(shared) and len(run_ids) >= 2:
+
+        rows_all = _kappa_rows(shared)
+
+        ident = sum(1 for r in rows_all if len(set(r)) == 1)
+
+        agreement["same_unit_in_all_runs_pct"] = (
+            ident / len(rows_all) * 100
+        )
+
+        agreement["changed_unit_pct"] = (
+            100 - agreement["same_unit_in_all_runs_pct"]
+        )
+
+        agreement["fleiss_kappa"] = fleiss_kappa(
+            rows_all,
+            cats
+        )
+
+    else:
+
+        agreement["same_unit_in_all_runs_pct"] = float("nan")
+        agreement["changed_unit_pct"] = float("nan")
+        agreement["fleiss_kappa"] = None
+
+    out["agreement"] = pd.DataFrame(
+        list(agreement.items()),
+        columns=["quantity", "value"]
+    )
+
+    # by role
+    role_rows = []
+
+    for role in ("PF", "SF", "PR"):
+
+        part = shared[
+            shared.index.get_level_values("role") == role
+        ]
+
+        if len(part) == 0:
+            continue
+
+        rr = _kappa_rows(part)
+
+        role_rows.append(
+            {
+                "role": role,
+                "expressions_in_all_runs": len(part),
+                "same_unit_pct": sum(
+                    1 for r in rr if len(set(r)) == 1
+                ) / len(rr) * 100,
+                "fleiss_kappa": fleiss_kappa(
+                    rr,
+                    sorted({u for r in rr for u in r})
+                )
+            }
+        )
+
+    out["agreement_by_role"] = pd.DataFrame(role_rows)
+
+    # pairwise Cohen's kappa, % agreement, Jaccard of expression sets
+    pair_rows = []
+
+    for i in range(len(run_ids)):
+
+        for j in range(i + 1, len(run_ids)):
+
+            a, b = run_ids[i], run_ids[j]
+
+            if a not in pivot.columns or b not in pivot.columns:
+                continue
+
+            both = pivot[[a, b]].dropna()
+
+            present_a = set(pivot[a].dropna().index)
+
+            present_b = set(pivot[b].dropna().index)
+
+            union = present_a | present_b
+
+            la = list(both[a])
+
+            lb = list(both[b])
+
+            pair_rows.append(
+                {
+                    "run_a": a,
+                    "run_b": b,
+                    "shared_expressions": len(both),
+                    "pct_agreement": (
+                        sum(1 for x, y in zip(la, lb) if x == y)
+                        / len(la) * 100
+                        if la
+                        else float("nan")
+                    ),
+                    "cohen_kappa": _cohen_kappa(la, lb),
+                    "jaccard_expression_sets": (
+                        len(present_a & present_b) / len(union)
+                        if union
+                        else float("nan")
+                    )
+                }
+            )
+
+    pairs = pd.DataFrame(pair_rows)
+
+    out["pairwise"] = pairs
+
+    if len(pairs):
+
+        out["pairwise_summary"] = pd.DataFrame(
+            [
+                ("mean pairwise % agreement", pairs["pct_agreement"].mean()),
+                (
+                    "mean pairwise Cohen kappa",
+                    pd.to_numeric(
+                        pairs["cohen_kappa"],
+                        errors="coerce"
+                    ).mean()
+                ),
+                (
+                    "mean Jaccard of expression sets",
+                    pairs["jaccard_expression_sets"].mean()
+                ),
+            ],
+            columns=["quantity", "value"]
+        )
+
+    else:
+
+        out["pairwise_summary"] = pd.DataFrame(
+            columns=["quantity", "value"]
+        )
+
+    # ----- 4. unstable phrases and unit transitions ---------
+
+    unstable = []
+
+    trans = Counter()
+
+    for key, row in shared.iterrows():
+
+        units = list(row)
+
+        if len(set(units)) > 1:
+
+            c = Counter(units)
+
+            unstable.append(
+                {
+                    "role": key[0],
+                    "original_row": key[1],
+                    "phrase": key[2],
+                    "units_across_runs": "; ".join(
+                        f"{u}:{n_}"
+                        for u, n_ in c.most_common()
+                    )
+                }
+            )
+
+            for x in range(len(c)):
+
+                for y in range(x + 1, len(c)):
+
+                    pair = sorted(
+                        [list(c)[x], list(c)[y]]
+                    )
+
+                    trans[" <-> ".join(pair)] += 1
+
+    out["unstable_expressions"] = pd.DataFrame(unstable)
+
+    out["unit_transitions"] = pd.DataFrame(
+        [
+            {"unit_pair": k, "expressions": v}
+            for k, v in trans.most_common()
+        ]
+    )
+
+    phrase_units = (
+        d_items.groupby(["phrase", "unit"])
+        .size()
+        .reset_index(name="n")
+    )
+
+    ph_rows = []
+
+    for phrase, g in phrase_units.groupby("phrase"):
+
+        if len(g) > 1:
+
+            g = g.sort_values("n", ascending=False)
+
+            ph_rows.append(
+                {
+                    "phrase": phrase,
+                    "total_occurrences_all_runs": int(g["n"].sum()),
+                    "units": "; ".join(
+                        f"{u}:{n_}"
+                        for u, n_ in zip(g["unit"], g["n"])
+                    )
+                }
+            )
+
+    out["unstable_phrases"] = (
+        pd.DataFrame(ph_rows)
+        .sort_values(
+            "total_occurrences_all_runs",
+            ascending=False
+        )
+        .reset_index(drop=True)
+        if ph_rows
+        else pd.DataFrame()
+    )
+
+    # ----- 5. network critical nodes ------------------------
+
+    use_w = False
+
+    if "unit_weights" in sm.columns and len(sm):
+
+        use_w = str(
+            sm["unit_weights"].iloc[0]
+        ).lower() == "true"
+
+    node_tables = {}
+
+    for rid in run_ids:
+
+        part = d_items[d_items["run_id"] == rid]
+
+        fake = {
+            role: {"items_by_original_row": defaultdict(list)}
+            for role in ROLE_LABELS
+        }
+
+        for rec in part.itertuples(index=False):
+
+            if rec.unit not in SHORT_TO_FULL:
+                continue
+
+            fake[rec.role]["items_by_original_row"][
+                rec.original_row
+            ].append(
+                (rec.phrase, SHORT_TO_FULL[rec.unit])
+            )
+
+        graph = build_network_data(
+            fake,
+            top_n,
+            use_unit_weights=use_w
+        )
+
+        table = build_network_table(graph)
+
+        if table is not None and len(table):
+
+            node_tables[rid] = table.set_index("Node")
+
+    net_rows = []
+
+    if len(node_tables) == len(run_ids) and node_tables:
+
+        node_sets = [
+            set(t.index) for t in node_tables.values()
+        ]
+
+        inter = set.intersection(*node_sets)
+
+        union = set.union(*node_sets)
+
+        identical = 0
+
+        for node in sorted(union):
+
+            present = [
+                t.loc[node] for t in node_tables.values()
+                if node in t.index
+            ]
+
+            occ = [int(p["Occurrences"]) for p in present]
+
+            crit = [float(p["Criticality"]) for p in present]
+
+            same = (
+                len(present) == len(node_tables)
+                and len(set(occ)) == 1
+                and len(set(crit)) == 1
+            )
+
+            identical += int(same)
+
+            net_rows.append(
+                {
+                    "node": node,
+                    "runs_present": len(present),
+                    "occurrences_min": min(occ),
+                    "occurrences_max": max(occ),
+                    "criticality_min": min(crit),
+                    "criticality_max": max(crit),
+                    "identical_in_all_runs": same
+                }
+            )
+
+        jac = []
+
+        sets = list(node_sets)
+
+        for x in range(len(sets)):
+
+            for y in range(x + 1, len(sets)):
+
+                jac.append(
+                    len(sets[x] & sets[y])
+                    / len(sets[x] | sets[y])
+                )
+
+        out["network_summary"] = pd.DataFrame(
+            [
+                ("nodes compared per run (top N)", top_n),
+                ("nodes in all runs", len(inter)),
+                ("nodes in any run", len(union)),
+                (
+                    "identical node membership in all runs",
+                    len(inter) == len(union)
+                ),
+                (
+                    "nodes with identical frequency and criticality "
+                    "in all runs",
+                    identical
+                ),
+                (
+                    "mean pairwise Jaccard of node sets",
+                    sum(jac) / len(jac) if jac else float("nan")
+                ),
+            ],
+            columns=["quantity", "value"]
+        )
+
+    else:
+
+        out["network_summary"] = pd.DataFrame(
+            columns=["quantity", "value"]
+        )
+
+    out["network_nodes"] = pd.DataFrame(net_rows)
+
+    return out
+
+
+def build_evaluation_zip(
+    results,
+    runs_table,
+    params
+):
+
+    import zipfile
+
+    buffer = BytesIO()
+
+    with zipfile.ZipFile(
+        buffer,
+        "w",
+        zipfile.ZIP_DEFLATED
+    ) as z:
+
+        z.writestr(
+            "00_run_inclusion.csv",
+            runs_table.to_csv(index=False).encode("utf-8-sig")
+        )
+
+        for i, (name, frame) in enumerate(
+            results.items(),
+            start=1
+        ):
+
+            if isinstance(frame, pd.DataFrame) and len(frame):
+
+                z.writestr(
+                    f"{i:02d}_{name}.csv",
+                    frame.to_csv(index=False).encode("utf-8-sig")
+                )
+
+        z.writestr(
+            "README.json",
+            json.dumps(
+                {
+                    "generated_utc": utc_now_iso(),
+                    "app_version": APP_VERSION,
+                    "parameters": params,
+                    "note": (
+                        "All values are computed from the run log only. "
+                        "Only independent model executions are included. "
+                        "Expression identity = role, original row, "
+                        "phrase, occurrence number within the row. "
+                        "Kappa is computed on expressions present in "
+                        "all included runs; other expressions are "
+                        "reported through coverage and Jaccard."
+                    )
+                },
+                ensure_ascii=False,
+                indent=2
+            ).encode("utf-8")
+        )
+
+    return buffer.getvalue()
 
 
 def build_analysis(
@@ -4836,6 +5575,10 @@ def main():
         {}
     )
 
+    # Filled when the reviewer evaluation is computed; used by the
+    # HTML report.
+    report_eval = None
+
     if run_id:
 
         summary = {
@@ -5010,80 +5753,280 @@ def main():
             "Expressions the model labelled 'None' are not logged."
         )
 
-        if len(run_logs) >= 2:
+        with st.expander(
+            "📊 Evaluation for reviewers (computed from the run log)"
+        ):
 
-            with st.expander(
-                "📐 Agreement between runs (Fleiss' kappa)"
-            ):
+            ev_source = st.radio(
+                "Data source",
+                [
+                    "Current session log",
+                    "Uploaded log files (CSV)"
+                ],
+                horizontal=True
+            )
 
-                chosen = st.multiselect(
-                    "Runs to compare",
-                    ordered_ids,
-                    default=ordered_ids
+            ev_expr = None
+            ev_sum = None
+
+            if ev_source == "Current session log":
+
+                ev_expr = expr_df.copy()
+                ev_sum = summary_df.copy()
+
+            else:
+
+                up_expr = st.file_uploader(
+                    "Expression log (CSV)",
+                    type=["csv"],
+                    key="ev_expr_upload"
                 )
 
-                if len(chosen) >= 2:
+                up_sum = st.file_uploader(
+                    "Run summary (CSV)",
+                    type=["csv"],
+                    key="ev_sum_upload"
+                )
 
-                    agr = compute_interrun_agreement(
-                        [
-                            run_logs[r]["records"]
-                            for r in chosen
-                        ]
-                    )
+                if up_expr is not None and up_sum is not None:
 
-                    if agr is None:
+                    try:
 
-                        st.info(
-                            "Not enough classified expressions."
+                        ev_expr = pd.read_csv(
+                            BytesIO(up_expr.getvalue())
                         )
 
-                    else:
-
-                        a1, a2, a3, a4 = st.columns(4)
-
-                        a1.metric(
-                            "Expressions in all runs",
-                            f"{agr['expressions_in_all_runs']}"
-                            f" / {agr['expressions_total']}",
-                            f"{agr['coverage'] * 100:.1f} %"
+                        ev_sum = pd.read_csv(
+                            BytesIO(up_sum.getvalue())
                         )
 
-                        a2.metric(
-                            "Same unit in all runs",
-                            "n/a"
-                            if agr["identical_unit_share"] is None
-                            else f"{agr['identical_unit_share'] * 100:.1f} %"
-                        )
+                        need_e = {
+                            "run_id", "role", "original_row",
+                            "phrase", "unit", "prompt_sha256"
+                        }
 
-                        a3.metric(
-                            "Changed unit",
-                            "n/a"
-                            if agr["changed_unit_share"] is None
-                            else f"{agr['changed_unit_share'] * 100:.1f} %"
-                        )
+                        need_s = {
+                            "run_id", "model", "sigma_total",
+                            "answers_api", "answers_cache",
+                            "answers_prefilter", "answers_missing"
+                        }
 
-                        a4.metric(
-                            "Fleiss' kappa",
-                            "n/a"
-                            if agr["fleiss_kappa"] is None
-                            else f"{agr['fleiss_kappa']:.3f}"
-                        )
+                        if (
+                            not need_e.issubset(ev_expr.columns)
+                            or not need_s.issubset(ev_sum.columns)
+                        ):
 
-                        st.caption(
-                            "An expression is identified by role, "
-                            "original row and phrase. Kappa is computed "
-                            "only for expressions present in ALL chosen "
-                            "runs; expressions present in only some runs "
-                            "reflect different segmentation and are "
-                            "reflected in the coverage figure. Runs that "
-                            "reuse cached answers inflate agreement."
-                        )
+                            st.error(
+                                "The files do not look like the exported "
+                                "expression log and run summary."
+                            )
+
+                            ev_expr = None
+                            ev_sum = None
+
+                    except Exception as e:
+
+                        st.error(f"Could not read the files: {e}")
+
+                        ev_expr = None
+                        ev_sum = None
 
                 else:
 
                     st.caption(
-                        "Select at least two runs."
+                        "Upload both files exported from this app."
                     )
+
+            if ev_expr is not None and ev_sum is not None:
+
+                ev_c1, ev_c2 = st.columns(2)
+
+                ref_sigma = ev_c1.number_input(
+                    "Reference (manual) overall σ, °S",
+                    value=32.76,
+                    step=0.01,
+                    format="%.3f"
+                )
+
+                ev_top_n = ev_c2.slider(
+                    "Critical network nodes compared (top N)",
+                    5,
+                    50,
+                    25
+                )
+
+                runs_tab = classify_runs_for_evaluation(
+                    ev_expr,
+                    ev_sum
+                )
+
+                st.markdown(
+                    "**Run inclusion** (only independent model "
+                    "executions are evaluated)"
+                )
+
+                st.dataframe(
+                    runs_tab,
+                    use_container_width=True,
+                    hide_index=True
+                )
+
+                ok = runs_tab[runs_tab["included"]].copy()
+
+                if ok.empty:
+
+                    st.info(
+                        "No independent model executions in the log yet."
+                    )
+
+                else:
+
+                    ok["config"] = (
+                        ok["model"] + " | " + ok["prompt_sha256"].str[:10]
+                    )
+
+                    configs = sorted(ok["config"].unique())
+
+                    chosen_cfg = st.selectbox(
+                        "Configuration (model | prompt hash)",
+                        configs
+                    )
+
+                    chosen_runs = list(
+                        ok[ok["config"] == chosen_cfg]["run_id"]
+                    )
+
+                    if len(configs) > 1:
+
+                        st.caption(
+                            "Runs with a different model or prompt are "
+                            "never mixed in one evaluation."
+                        )
+
+                    if len(chosen_runs) < 2:
+
+                        st.info(
+                            "At least two independent runs with the same "
+                            "model and prompt are needed."
+                        )
+
+                    else:
+
+                        if "N" in ev_sum.columns and ev_sum[
+                            ev_sum["run_id"].astype(str).isin(
+                                [str(r) for r in chosen_runs]
+                            )
+                        ]["N"].nunique() > 1:
+
+                            st.warning(
+                                "Runs were registered with different "
+                                "N values; σ values are not comparable."
+                            )
+
+                        res = evaluate_group(
+                            ev_expr,
+                            ev_sum,
+                            chosen_runs,
+                            ref_sigma,
+                            ev_top_n
+                        )
+
+                        def _show(title, key, fmt=True):
+
+                            frame = res.get(key)
+
+                            if frame is None or len(frame) == 0:
+                                return
+
+                            st.markdown(f"**{title}**")
+
+                            st.dataframe(
+                                frame,
+                                use_container_width=True,
+                                hide_index=True
+                            )
+
+                        report_eval = {
+                            "res": res,
+                            "runs_tab": runs_tab,
+                            "config": chosen_cfg,
+                            "runs": chosen_runs,
+                            "ref": ref_sigma,
+                            "top_n": ev_top_n,
+                            "source": ev_source
+                        }
+
+                        st.success(
+                            f"Evaluated {len(chosen_runs)} independent runs."
+                        )
+
+                        _show(
+                            "1. Aggregate stability across runs",
+                            "stability"
+                        )
+                        _show(
+                            "Rating category of the overall σ",
+                            "rating_counts"
+                        )
+                        _show(
+                            "2. Comparison with the reference",
+                            "reference"
+                        )
+                        _show(
+                            "3. Expression-level agreement (all runs)",
+                            "agreement"
+                        )
+                        _show(
+                            "Agreement by role",
+                            "agreement_by_role"
+                        )
+                        _show(
+                            "Pairwise agreement summary",
+                            "pairwise_summary"
+                        )
+                        _show(
+                            "Pairwise agreement (run pairs)",
+                            "pairwise"
+                        )
+                        _show(
+                            "4. Unit transitions between runs",
+                            "unit_transitions"
+                        )
+                        _show(
+                            "Phrases with more than one unit "
+                            "(across all runs)",
+                            "unstable_phrases"
+                        )
+                        _show(
+                            "Unstable expressions (same expression, "
+                            "different unit)",
+                            "unstable_expressions"
+                        )
+                        _show(
+                            "5. Critical network nodes: stability",
+                            "network_summary"
+                        )
+                        _show(
+                            "Network nodes across runs",
+                            "network_nodes"
+                        )
+
+                        st.download_button(
+                            "⬇️ Evaluation tables (ZIP of CSV files)",
+                            data=build_evaluation_zip(
+                                res,
+                                runs_tab,
+                                {
+                                    "configuration": chosen_cfg,
+                                    "runs": chosen_runs,
+                                    "reference_sigma": ref_sigma,
+                                    "network_top_n": ev_top_n
+                                }
+                            ),
+                            file_name="run_log_evaluation.zip",
+                            mime="application/zip",
+                            use_container_width=True
+                        )
 
         if st.button(
             "🧹 Remove previous runs from the log (keep current)",
@@ -5118,6 +6061,215 @@ def main():
         f"Stress degree and kcal analysis PRO — Report ({calc_label})"
     )
 
+    # --------------------------------------------------------
+    # RUN LOG SECTIONS FOR THE REPORT
+    # --------------------------------------------------------
+
+    def _frame_html(frame):
+
+        return frame.to_html(
+            index=False,
+            border=0,
+            classes="report-table",
+            justify="left",
+            na_rep="",
+            float_format=lambda x: f"{x:.4g}"
+        )
+
+    run_log_sections = []
+
+    if run_id and run_id in run_logs:
+
+        cur = run_logs[run_id]
+
+        cur_meta = cur["meta"]
+
+        cur_sum = cur["summary"]
+
+        run_log_sections.append(
+            (
+                "Run log (reproducibility record)",
+                (
+                    "<p>Each click on Action creates one run with a unique "
+                    "identifier. For every classified expression the run "
+                    "log records the run, time, model, prompt hash, role, "
+                    "column, original row (0-based dataframe index), "
+                    "expression number, phrase, unit and the source of the "
+                    "decision (api / cache / prefilter / dictionary / "
+                    "missing). The metadata contain the complete "
+                    "classification prompt, model identifier, parameters, "
+                    "batching rules, normalisation, column names and "
+                    "software versions. Expressions that the model labelled "
+                    "'None' are not logged. The expression log, run summary "
+                    "and run metadata are available as CSV/JSON exports "
+                    "from the application.</p>"
+                    f"<p><b>Run in this report:</b> "
+                    f"{html.escape(str(run_id))}<br>"
+                    f"<b>Started (UTC):</b> "
+                    f"{html.escape(str(cur_meta.get('started_utc')))}<br>"
+                    f"<b>Finished (UTC):</b> "
+                    f"{html.escape(str(cur_meta.get('finished_utc')))}<br>"
+                    f"<b>Application version:</b> "
+                    f"{html.escape(str(cur_meta.get('app_version')))}<br>"
+                    f"<b>Answers from API / cache / pre-filter / missing:</b> "
+                    f"{cur_sum.get('answers_api', 0)} / "
+                    f"{cur_sum.get('answers_cache', 0)} / "
+                    f"{cur_sum.get('answers_prefilter', 0)} / "
+                    f"{cur_sum.get('answers_missing', 0)}<br>"
+                    f"<b>Independent model execution:</b> "
+                    + (
+                        "yes"
+                        if (
+                            cur_sum.get('answers_cache', 0) == 0
+                            and cur_sum.get('answers_prefilter', 0) == 0
+                            and cur_sum.get('answers_missing', 0) == 0
+                            and cur_sum.get('answers_api', 0) > 0
+                        )
+                        else "no (cached, pre-filtered, dictionary or "
+                        "incomplete answers)"
+                    )
+                    + "</p>"
+                )
+            )
+        )
+
+        param_rows = []
+
+        for k, v in cur_meta.items():
+
+            if k in ("system_instruction", "software"):
+                continue
+
+            param_rows.append(
+                {
+                    "parameter": k,
+                    "value": (
+                        json.dumps(v, ensure_ascii=False)
+                        if isinstance(v, (dict, list))
+                        else str(v)
+                    )
+                }
+            )
+
+        run_log_sections.append(
+            (
+                "Run parameters",
+                _frame_html(pd.DataFrame(param_rows))
+            )
+        )
+
+        software = cur_meta.get("software", {})
+
+        if software:
+
+            run_log_sections.append(
+                (
+                    "Software versions",
+                    _frame_html(
+                        pd.DataFrame(
+                            [
+                                {"component": k, "version": str(v)}
+                                for k, v in software.items()
+                            ]
+                        )
+                    )
+                )
+            )
+
+        if cur_meta.get("system_instruction"):
+
+            run_log_sections.append(
+                (
+                    "Classification prompt (complete)",
+                    "<pre style='white-space:pre-wrap;background:#f8fafc;"
+                    "border:1px solid #dbe3ec;border-radius:8px;"
+                    "padding:12px 14px;font-size:13px;'>"
+                    + html.escape(
+                        cur_meta["system_instruction"]
+                    )
+                    + "</pre>"
+                )
+            )
+
+        run_log_sections.append(
+            (
+                "Runs recorded in this session",
+                _frame_html(
+                    pd.DataFrame(
+                        [
+                            run_logs[r]["summary"]
+                            for r in sorted(run_logs)
+                        ]
+                    )
+                )
+            )
+        )
+
+    if report_eval is not None:
+
+        ev = report_eval["res"]
+
+        run_log_sections.append(
+            (
+                "Evaluation of repeated executions (from the run log)",
+                (
+                    "<p>Computed only from the run log. Only independent "
+                    "model executions of one configuration are included "
+                    "(runs that reused cached or dictionary-classified "
+                    "answers are excluded automatically). "
+                    f"<b>Configuration:</b> "
+                    f"{html.escape(str(report_eval['config']))}<br>"
+                    f"<b>Runs evaluated:</b> {len(report_eval['runs'])}<br>"
+                    f"<b>Reference overall σ:</b> "
+                    f"{report_eval['ref']:.3f} °S<br>"
+                    f"<b>Data source:</b> "
+                    f"{html.escape(str(report_eval['source']))}</p>"
+                    "<p>Expression identity = role, original row, phrase "
+                    "and occurrence number within the row. Kappa is "
+                    "computed on expressions present in all included runs; "
+                    "expressions found in only some runs are reflected in "
+                    "the coverage and Jaccard figures.</p>"
+                )
+            )
+        )
+
+        for title, key in (
+            ("Run inclusion", None),
+            ("Aggregate stability across runs", "stability"),
+            ("Rating category of the overall σ", "rating_counts"),
+            ("Comparison with the reference", "reference"),
+            ("Expression-level agreement (all runs)", "agreement"),
+            ("Agreement by role", "agreement_by_role"),
+            ("Pairwise agreement summary", "pairwise_summary"),
+            ("Pairwise agreement (run pairs)", "pairwise"),
+            ("Unit transitions between runs", "unit_transitions"),
+            (
+                "Phrases with more than one unit (across all runs)",
+                "unstable_phrases"
+            ),
+            ("Critical network nodes: stability", "network_summary"),
+            ("Network nodes across runs", "network_nodes"),
+        ):
+
+            frame = (
+                report_eval["runs_tab"]
+                if key is None
+                else ev.get(key)
+            )
+
+            if frame is None or len(frame) == 0:
+                continue
+
+            if key == "unstable_phrases":
+                frame = frame.head(40)
+
+            run_log_sections.append(
+                (
+                    title,
+                    _frame_html(frame)
+                )
+            )
+
     html_report = build_report_html(
         report_title,
         run_model,
@@ -5132,6 +6284,7 @@ def main():
         role_tree_fig,
         network_fig,
         net_df,
+        run_log_sections=run_log_sections,
         text_sections=[
             (
                 "Method",
