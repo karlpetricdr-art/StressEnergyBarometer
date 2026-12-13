@@ -8,6 +8,10 @@ import html
 import base64
 import hashlib
 import os
+import sys
+import platform
+import uuid
+from datetime import datetime, timezone
 from io import BytesIO
 from collections import Counter, defaultdict
 from typing import List, Literal
@@ -39,7 +43,7 @@ st.set_page_config(
 # Keys that survive "Reset session".
 # The uploaded file is stored as raw bytes under "stored_file",
 # so it does not depend on the file_uploader widget state.
-KEEP_KEYS = {"stored_file"}
+KEEP_KEYS = {"stored_file", "run_logs"}   # run_logs = reproducibility record
 
 
 def reset_app():
@@ -574,6 +578,10 @@ OUTPUT_TOKEN_CAP = 8192
 
 MAX_RETRIES = 2
 
+# Reproducibility log (run log)
+APP_VERSION = "2.1-runlog"
+RUN_LOG_PATH = "run_log.jsonl"
+
 # A dictionary root must have at least this many characters
 # to be trusted by the offline pre-filter (avoids "tek", "art", "rok" ...).
 PREFILTER_MIN_ROOT_LEN = 4
@@ -1088,6 +1096,7 @@ def run_ai_classification_merged(
         missing   {"PF": n, "SF": n, "PR": n}
         stats     {"cache": n, "prefilter": n, "api": n}
         usage     {"in": tokens, "out": tokens}
+        sources   {"PF:12": "api" | "cache" | "prefilter", ...}
     """
 
     if batch_size <= 0:
@@ -1138,6 +1147,8 @@ def run_ai_classification_merged(
 
     stats = Counter()
 
+    rid_source = {}
+
     for role, col in role_cols:
 
         for idx, value in df[col].dropna().items():
@@ -1159,6 +1170,8 @@ def run_ai_classification_merged(
                 if pre_items is not None:
 
                     results[rid] = pre_items
+
+                    rid_source[rid] = "prefilter"
 
                     stats["prefilter"] += 1
 
@@ -1183,6 +1196,8 @@ def run_ai_classification_merged(
                 ]
 
                 used_keys.add(ckey)
+
+                rid_source[rid] = "cache"
 
                 stats["cache"] += 1
 
@@ -1255,6 +1270,8 @@ def run_ai_classification_merged(
 
                     used_keys.add(ckey)
 
+                    rid_source[rid] = "api"
+
                     stats["api"] += 1
 
                 if answered:
@@ -1295,7 +1312,8 @@ def run_ai_classification_merged(
         results,
         dict(missing),
         dict(stats),
-        ctx["usage"]
+        ctx["usage"],
+        rid_source
     )
 
 
@@ -2835,6 +2853,348 @@ p {{
 # batches, so the system instruction is paid once per batch.
 # ============================================================
 
+# ------------------------------------------------------------
+# RUN LOG HELPERS (reproducibility record)
+#
+# Every click on Action = one run with a unique run_id. For each
+# run the app records, per expression: role, original row, phrase,
+# unit and the SOURCE of the decision (api / cache / prefilter /
+# dictionary / missing). Together with the run metadata (full
+# prompt, model, parameters, software versions) this allows an
+# independent calculation of inter-run agreement (Fleiss' kappa).
+# ------------------------------------------------------------
+
+LOG_COLUMNS = [
+    "run_id",
+    "timestamp_utc",
+    "model",
+    "prompt_sha256",
+    "role",
+    "column",
+    "original_row",
+    "expr_index",
+    "phrase",
+    "unit",
+    "source",
+    "answer_text"
+]
+
+
+def utc_now_iso():
+
+    return datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+
+def software_versions():
+
+    versions = {
+        "python": sys.version.split()[0],
+        "platform": platform.platform()
+    }
+
+    try:
+
+        from importlib import metadata
+
+        for pkg in (
+            "streamlit",
+            "pandas",
+            "google-genai",
+            "pydantic",
+            "networkx",
+            "pyvis",
+            "plotly"
+        ):
+
+            try:
+                versions[pkg] = metadata.version(pkg)
+            except Exception:
+                versions[pkg] = "unknown"
+
+    except Exception:
+        pass
+
+    return versions
+
+
+def make_log_rows(
+    run_id,
+    timestamp,
+    model_label,
+    prompt_sha,
+    role,
+    col,
+    df,
+    non_empty_index,
+    per_row_items,
+    source_of
+):
+
+    """
+    One record per classified expression. A response that
+    produced no expression still gets ONE record with an empty
+    phrase/unit, so the log proves that the row was processed.
+    """
+
+    rows = []
+
+    for idx, items in zip(
+        non_empty_index,
+        per_row_items
+    ):
+
+        source = source_of(idx)
+
+        answer_text = str(
+            df[col].loc[idx]
+        )
+
+        if not items:
+
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "timestamp_utc": timestamp,
+                    "model": model_label,
+                    "prompt_sha256": prompt_sha,
+                    "role": role,
+                    "column": str(col),
+                    "original_row": int(idx)
+                    if isinstance(idx, (int,))
+                    or str(idx).lstrip("-").isdigit()
+                    else str(idx),
+                    "expr_index": 0,
+                    "phrase": "",
+                    "unit": "",
+                    "source": source,
+                    "answer_text": answer_text
+                }
+            )
+
+            continue
+
+        for k, (phrase, category) in enumerate(
+            items,
+            start=1
+        ):
+
+            rows.append(
+                {
+                    "run_id": run_id,
+                    "timestamp_utc": timestamp,
+                    "model": model_label,
+                    "prompt_sha256": prompt_sha,
+                    "role": role,
+                    "column": str(col),
+                    "original_row": int(idx)
+                    if isinstance(idx, (int,))
+                    or str(idx).lstrip("-").isdigit()
+                    else str(idx),
+                    "expr_index": k,
+                    "phrase": phrase,
+                    "unit": CATEGORY_SHORT.get(
+                        category,
+                        category
+                    ),
+                    "source": source,
+                    "answer_text": answer_text
+                }
+            )
+
+    return rows
+
+
+def append_run_log_file(
+    run_id,
+    run_meta,
+    summary,
+    records
+):
+
+    """
+    Append-only JSON-lines archive on disk (without the original
+    answer texts). On Streamlit Cloud the disk is not permanent,
+    so the download buttons remain the reliable way to archive.
+    """
+
+    try:
+
+        with open(
+            RUN_LOG_PATH,
+            "a",
+            encoding="utf-8"
+        ) as f:
+
+            f.write(
+                json.dumps(
+                    {
+                        "type": "run_meta",
+                        "run_id": run_id,
+                        "meta": run_meta,
+                        "summary": summary
+                    },
+                    ensure_ascii=False
+                ) + "\n"
+            )
+
+            for r in records:
+
+                clean = {
+                    k: v
+                    for k, v in r.items()
+                    if k != "answer_text"
+                }
+
+                clean["type"] = "expression"
+
+                f.write(
+                    json.dumps(
+                        clean,
+                        ensure_ascii=False
+                    ) + "\n"
+                )
+
+    except Exception:
+        pass
+
+
+def fleiss_kappa(rating_rows, categories):
+
+    """
+    rating_rows: list of lists; each inner list holds the unit
+    assigned to ONE item by each of the n runs.
+    """
+
+    N = len(rating_rows)
+
+    if N == 0:
+        return None
+
+    n = len(rating_rows[0])
+
+    if n < 2:
+        return None
+
+    counts_per_cat = Counter()
+
+    p_i = []
+
+    for ratings in rating_rows:
+
+        c = Counter(ratings)
+
+        counts_per_cat.update(c)
+
+        p_i.append(
+            (
+                sum(v * v for v in c.values()) - n
+            ) / (n * (n - 1))
+        )
+
+    p_bar = sum(p_i) / N
+
+    p_e = sum(
+        (counts_per_cat[cat] / (N * n)) ** 2
+        for cat in categories
+    )
+
+    if p_e >= 1.0:
+        return 1.0 if p_bar >= 1.0 else None
+
+    return (p_bar - p_e) / (1.0 - p_e)
+
+
+def compute_interrun_agreement(runs_records):
+
+    """
+    Agreement between runs at the expression level.
+
+    An expression is identified by (role, original_row, phrase).
+    Only expressions that were recognised in ALL selected runs can
+    be compared directly. Expressions found in only some of the runs
+    are a segmentation difference and are reported separately.
+    """
+
+    runs = []
+
+    for records in runs_records:
+
+        d = {}
+
+        for r in records:
+
+            if r["phrase"] and r["unit"]:
+
+                d.setdefault(
+                    (
+                        r["role"],
+                        r["original_row"],
+                        r["phrase"]
+                    ),
+                    r["unit"]
+                )
+
+        runs.append(d)
+
+    if len(runs) < 2:
+        return None
+
+    all_keys = set().union(
+        *[set(d) for d in runs]
+    )
+
+    shared = [
+        k for k in all_keys
+        if all(k in d for d in runs)
+    ]
+
+    if not all_keys:
+        return None
+
+    result = {
+        "runs": len(runs),
+        "expressions_total": len(all_keys),
+        "expressions_in_all_runs": len(shared),
+        "coverage": len(shared) / len(all_keys),
+        "identical_unit_share": None,
+        "changed_unit_share": None,
+        "fleiss_kappa": None
+    }
+
+    if shared:
+
+        rating_rows = [
+            [d[k] for d in runs]
+            for k in shared
+        ]
+
+        identical = sum(
+            1 for row in rating_rows
+            if len(set(row)) == 1
+        )
+
+        categories = sorted(
+            {u for row in rating_rows for u in row}
+        )
+
+        result["identical_unit_share"] = (
+            identical / len(shared)
+        )
+
+        result["changed_unit_share"] = (
+            1 - identical / len(shared)
+        )
+
+        result["fleiss_kappa"] = fleiss_kappa(
+            rating_rows,
+            categories
+        )
+
+    return result
+
+
 def build_analysis(
     df,
     classification_mode,
@@ -2860,15 +3220,27 @@ def build_analysis(
 
     use_ai = classification_mode.startswith("AI")
 
+    run_id = (
+        datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+        + "-"
+        + uuid.uuid4().hex[:6]
+    )
+
+    started_utc = utc_now_iso()
+
     meta = {
         "stats": {},
         "missing": {},
         "missing_total": 0,
         "tokens_in": 0,
-        "tokens_out": 0
+        "tokens_out": 0,
+        "run_id": run_id,
+        "started_utc": started_utc
     }
 
     results = {}
+
+    sources = {}
 
     if use_ai:
 
@@ -2892,7 +3264,8 @@ def build_analysis(
                 results,
                 missing,
                 stats,
-                usage
+                usage,
+                sources
             ) = run_ai_classification_merged(
                 client,
                 model_name,
@@ -2921,6 +3294,95 @@ def build_analysis(
         )
         meta["tokens_in"] = usage["in"]
         meta["tokens_out"] = usage["out"]
+
+    # --------------------------------------------------------
+    # Run metadata (everything an independent replication needs)
+    # --------------------------------------------------------
+
+    if use_ai:
+
+        system_instruction = build_system_instruction(
+            included_shorts
+        )
+
+        prompt_sha = hashlib.sha256(
+            system_instruction.encode("utf-8")
+        ).hexdigest()
+
+        is_g4 = model_name.startswith("gemini-4")
+
+        run_params = {
+            "model": model_name,
+            "system_instruction": system_instruction,
+            "prompt_version": PROMPT_VERSION,
+            "response_format": (
+                "JSON: rows[{r: '<ROLE>:<row>', "
+                "i: [{p: phrase, c: unit code}]}]; "
+                "codes: " + json.dumps(
+                    CODE_TO_FULL,
+                    ensure_ascii=False
+                ) + ", N = none"
+            ),
+            "temperature": None if is_g4 else 0.1,
+            "thinking_level": THINKING_LEVEL if is_g4 else None,
+            "max_output_tokens_rule": (
+                f"min({OUTPUT_TOKEN_CAP}, {OUTPUT_TOKEN_BASE} + "
+                f"{OUTPUT_TOKENS_PER_ROW} * rows_in_batch)"
+            ),
+            "max_retries": MAX_RETRIES,
+            "batch_size_max_rows": batch_size,
+            "adaptive_batching": adaptive_batching,
+            "adaptive_min_rows": ADAPTIVE_MIN_ROWS,
+            "adaptive_char_budget": ADAPTIVE_CHAR_BUDGET,
+            "roles_processed_together": True,
+            "hybrid_prefilter": hybrid_prefilter,
+            "prefilter_min_root_len": PREFILTER_MIN_ROOT_LEN,
+            "ignore_cache": ignore_cache,
+            "normalisation": (
+                "phrases lower-cased; whitespace collapsed in the "
+                "request payload; cache key = sha256(prompt_version|"
+                "model|units|normalised answer text)"
+            )
+        }
+
+        model_label = model_name
+
+    else:
+
+        system_instruction = ""
+
+        prompt_sha = hashlib.sha256(
+            json.dumps(
+                CATEGORIES_MAP,
+                sort_keys=True,
+                ensure_ascii=False
+            ).encode("utf-8")
+        ).hexdigest()
+
+        run_params = {
+            "model": None,
+            "dictionary_sha256": prompt_sha,
+            "stopwords": len(SLO_STOPWORDS)
+        }
+
+        model_label = "dictionary"
+
+    run_params.update(
+        {
+            "run_id": run_id,
+            "app_version": APP_VERSION,
+            "classification_mode": classification_mode,
+            "included_units": list(included_shorts),
+            "columns": {
+                "PF": col_pf,
+                "SF": col_sf,
+                "PR": col_pr
+            },
+            "software": software_versions()
+        }
+    )
+
+    log_rows = []
 
     for role, col in roles:
 
@@ -2952,6 +3414,13 @@ def build_analysis(
                     items
                 )
 
+            def source_of(idx, role=role):
+
+                return sources.get(
+                    f"{role}:{idx}",
+                    "missing"
+                )
+
         else:
 
             try:
@@ -2981,6 +3450,10 @@ def build_analysis(
                 for i, _ in df[col].dropna().items()
             ]
 
+            def source_of(idx):
+
+                return "dictionary"
+
         # ----------------------------------------------------
         # Preserve original dataframe row IDs for network
         # ----------------------------------------------------
@@ -2996,6 +3469,21 @@ def build_analysis(
                 index
             ] = items
 
+        log_rows.extend(
+            make_log_rows(
+                run_id,
+                started_utc,
+                model_label,
+                prompt_sha,
+                role,
+                col,
+                df,
+                non_empty_index,
+                per_row_items,
+                source_of
+            )
+        )
+
         analysis[role] = {
             "classified": cls,
             "per_row": per_row,
@@ -3004,6 +3492,10 @@ def build_analysis(
                 items_by_original_row,
             "col_name": col
         }
+
+    meta["finished_utc"] = utc_now_iso()
+    meta["run"] = run_params
+    meta["log_records"] = log_rows
 
     analysis["_meta"] = meta
 
@@ -4321,6 +4813,289 @@ def main():
                     st.caption(
                         "No examples available."
                     )
+
+    # ========================================================
+    # RUN LOG (reproducibility record)
+    #
+    # Every Action click is one run. The log keeps, per
+    # expression, the role, original row, phrase, unit and the
+    # source of the decision, plus full run metadata. It allows
+    # an independent calculation of inter-run agreement.
+    # ========================================================
+
+    st.divider()
+
+    st.markdown(
+        "## 📜 Run log (reproducibility record)"
+    )
+
+    run_id = meta.get("run_id")
+
+    run_logs = st.session_state.setdefault(
+        "run_logs",
+        {}
+    )
+
+    if run_id:
+
+        summary = {
+            "run_id": run_id,
+            "started_utc": meta.get("started_utc"),
+            "finished_utc": meta.get("finished_utc"),
+            "mode": run_mode,
+            "model": run_model or "dictionary",
+            "N": n_input,
+            "unit_weights": use_unit_weights,
+            "sigma_total": round(sigma_total, 4),
+            "efficiency_pct": round(eta, 3),
+            "energy_loss_kcal": round(loss, 2),
+            "useful_energy_kcal": round(W_EU, 2),
+        }
+
+        for cat_name, d_ in cat_sigmas.items():
+
+            summary[
+                f"sigma_{CATEGORY_SHORT[cat_name]}"
+            ] = round(d_["sigma"], 4)
+
+        for role_name in ("PF", "SF", "PR"):
+
+            summary[
+                f"expressions_{role_name}"
+            ] = len(
+                analysis[role_name]["classified"]
+            )
+
+        summary["answers_api"] = stats.get("api", 0)
+        summary["answers_cache"] = stats.get("cache", 0)
+        summary["answers_prefilter"] = stats.get("prefilter", 0)
+        summary["answers_missing"] = missing_total
+        summary["tokens_in"] = meta.get("tokens_in", 0)
+        summary["tokens_out"] = meta.get("tokens_out", 0)
+
+        run_meta_full = dict(meta.get("run", {}))
+        run_meta_full["started_utc"] = meta.get("started_utc")
+        run_meta_full["finished_utc"] = meta.get("finished_utc")
+        run_meta_full["N"] = n_input
+        run_meta_full["unit_weights"] = use_unit_weights
+        run_meta_full["weighting_mode"] = weighting_mode
+        run_meta_full["independent_units"] = independent_units
+
+        is_new_run = run_id not in run_logs
+
+        run_logs[run_id] = {
+            "meta": run_meta_full,
+            "summary": summary,
+            "records": meta.get("log_records", [])
+        }
+
+        if is_new_run:
+
+            append_run_log_file(
+                run_id,
+                run_meta_full,
+                summary,
+                meta.get("log_records", [])
+            )
+
+    st.caption(
+        f"Runs recorded in this session: {len(run_logs)}. "
+        "Each Action click creates a new run. The log survives "
+        "'Reset session'. Download it after every important run "
+        "(server disk is not permanent). "
+        f"Append-only archive on disk: {RUN_LOG_PATH}."
+    )
+
+    if run_logs:
+
+        include_text = st.checkbox(
+            "Include original answer text in the expression log",
+            value=False,
+            help=(
+                "Off by default: the survey material is confidential. "
+                "Turn on only if the log stays inside the research team."
+            )
+        )
+
+        ordered_ids = sorted(run_logs)
+
+        summary_df = pd.DataFrame(
+            [run_logs[r]["summary"] for r in ordered_ids]
+        )
+
+        expr_df = pd.DataFrame(
+            [
+                rec
+                for r in ordered_ids
+                for rec in run_logs[r]["records"]
+            ],
+            columns=LOG_COLUMNS
+        )
+
+        if not include_text:
+
+            expr_df = expr_df.drop(
+                columns=["answer_text"]
+            )
+
+        st.dataframe(
+            summary_df,
+            use_container_width=True,
+            hide_index=True
+        )
+
+        cached_runs = [
+            r for r in ordered_ids
+            if run_logs[r]["summary"].get("answers_cache", 0)
+            + run_logs[r]["summary"].get("answers_prefilter", 0)
+            > 0
+        ]
+
+        if cached_runs:
+
+            st.warning(
+                "⚠️ Some runs reuse cached or dictionary-classified "
+                "answers (column 'source' in the expression log). "
+                "Such runs are NOT independent executions of the model. "
+                "For a repeated-execution experiment tick "
+                "'Ignore stored cache' and keep the pre-filter off. "
+                f"Affected runs: {', '.join(cached_runs)}"
+            )
+
+        d1, d2, d3 = st.columns(3)
+
+        d1.download_button(
+            "⬇️ Expression log (CSV)",
+            data=expr_df.to_csv(
+                index=False
+            ).encode("utf-8-sig"),
+            file_name="run_log_expressions.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+        d2.download_button(
+            "⬇️ Run summary (CSV)",
+            data=summary_df.to_csv(
+                index=False
+            ).encode("utf-8-sig"),
+            file_name="run_log_summary.csv",
+            mime="text/csv",
+            use_container_width=True
+        )
+
+        d3.download_button(
+            "⬇️ Run metadata (JSON)",
+            data=json.dumps(
+                {
+                    r: run_logs[r]["meta"]
+                    for r in ordered_ids
+                },
+                ensure_ascii=False,
+                indent=2
+            ).encode("utf-8"),
+            file_name="run_log_metadata.json",
+            mime="application/json",
+            use_container_width=True
+        )
+
+        st.caption(
+            "Metadata contains the complete classification prompt, "
+            "model identifier, parameters, batching rules, "
+            "normalisation, column names and software versions. "
+            "Expression log columns: run, time, model, prompt hash, "
+            "role, column, original row (0-based dataframe index), "
+            "expression number, phrase, unit, source "
+            "(api / cache / prefilter / dictionary / missing). "
+            "Expressions the model labelled 'None' are not logged."
+        )
+
+        if len(run_logs) >= 2:
+
+            with st.expander(
+                "📐 Agreement between runs (Fleiss' kappa)"
+            ):
+
+                chosen = st.multiselect(
+                    "Runs to compare",
+                    ordered_ids,
+                    default=ordered_ids
+                )
+
+                if len(chosen) >= 2:
+
+                    agr = compute_interrun_agreement(
+                        [
+                            run_logs[r]["records"]
+                            for r in chosen
+                        ]
+                    )
+
+                    if agr is None:
+
+                        st.info(
+                            "Not enough classified expressions."
+                        )
+
+                    else:
+
+                        a1, a2, a3, a4 = st.columns(4)
+
+                        a1.metric(
+                            "Expressions in all runs",
+                            f"{agr['expressions_in_all_runs']}"
+                            f" / {agr['expressions_total']}",
+                            f"{agr['coverage'] * 100:.1f} %"
+                        )
+
+                        a2.metric(
+                            "Same unit in all runs",
+                            "n/a"
+                            if agr["identical_unit_share"] is None
+                            else f"{agr['identical_unit_share'] * 100:.1f} %"
+                        )
+
+                        a3.metric(
+                            "Changed unit",
+                            "n/a"
+                            if agr["changed_unit_share"] is None
+                            else f"{agr['changed_unit_share'] * 100:.1f} %"
+                        )
+
+                        a4.metric(
+                            "Fleiss' kappa",
+                            "n/a"
+                            if agr["fleiss_kappa"] is None
+                            else f"{agr['fleiss_kappa']:.3f}"
+                        )
+
+                        st.caption(
+                            "An expression is identified by role, "
+                            "original row and phrase. Kappa is computed "
+                            "only for expressions present in ALL chosen "
+                            "runs; expressions present in only some runs "
+                            "reflect different segmentation and are "
+                            "reflected in the coverage figure. Runs that "
+                            "reuse cached answers inflate agreement."
+                        )
+
+                else:
+
+                    st.caption(
+                        "Select at least two runs."
+                    )
+
+        if st.button(
+            "🧹 Remove previous runs from the log (keep current)",
+            use_container_width=True
+        ):
+
+            for r in list(run_logs):
+
+                if r != run_id:
+                    run_logs.pop(r)
+
+            st.rerun()
 
     # ========================================================
     # HTML REPORT EXPORT
