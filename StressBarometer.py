@@ -6066,7 +6066,7 @@ def main():
 
                 ref_sigma = ev_c1.number_input(
                     "Reference (manual) overall σ, °S",
-                    value=32.76,
+                    value=29.48,
                     step=0.01,
                     format="%.3f"
                 )
