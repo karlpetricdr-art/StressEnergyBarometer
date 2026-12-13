@@ -6,6 +6,8 @@ import json
 import time
 import html
 import base64
+import hashlib
+import os
 from io import BytesIO
 from collections import Counter, defaultdict
 from typing import List, Literal
@@ -326,36 +328,52 @@ SHORT_TO_FULL = {
 }
 
 
+# Single-letter codes used ONLY in the AI prompt / JSON output
+# (fewer input and output tokens than the full category names).
+CODE_TO_FULL = {
+    "A": "Attentive (physical) unit",
+    "P": "Performance unit",
+    "I": "Individual Psychological unit",
+    "S": "Social unit",
+    "H": "Health biological unit"
+}
+
+
+FULL_TO_CODE = {
+    v: k for k, v in CODE_TO_FULL.items()
+}
+
+
+# Short definitions (token-saving). Same meaning as before,
+# only compressed for the AI prompt.
 CATEGORY_DEFINITIONS = {
 
     "Attentive (physical) unit": (
-        "Physical/sensory environment: noise, lighting, temperature, air, "
-        "ergonomics, orderliness and aesthetics of the space, smells, colors."
+        "physical/sensory environment: noise, light, temperature, air, "
+        "space, ergonomics, order, aesthetics, smells, colors."
     ),
 
     "Performance unit": (
-        "Factors related to performing tasks: deadlines, workload, "
-        "administrative procedures, information accessibility, training, "
-        "efficiency of tools/processes, physical activity as a form of relief."
+        "task performance: deadlines, workload, administration, "
+        "information access, training, efficiency of tools/processes, "
+        "physical activity as relief."
     ),
 
     "Individual Psychological unit": (
-        "Inner subjective emotional/psychological states of the individual: fear, "
-        "anxiety, self-confidence, calmness, feelings, personal meaning, values, "
-        "inner relaxation, self-image, mental well-being."
+        "inner emotional states: fear, anxiety, confidence, calmness, "
+        "feelings, meaning, values, relaxation, self-image, well-being."
     ),
 
     "Social unit": (
-        "Interpersonal and organizational/status-related factors: relationships "
-        "with coworkers, superiors, family, and friends; communication, conflicts, "
-        "bullying, teamwork, organizational climate, hierarchy, AS WELL AS status, "
-        "fairness, recognition, pay, job security, and economic factors "
-        "(this unit combines 'social' and 'partial social' from the article)."
+        "interpersonal and status factors: relations with coworkers, "
+        "superiors, family, friends; communication, conflict, mobbing, "
+        "teamwork, climate, hierarchy; status, fairness, recognition, "
+        "pay, job security, economic factors."
     ),
 
     "Health biological unit": (
-        "Physical health and biological factors: illness, fatigue, sleep, "
-        "hygiene, nutrition, physiological condition, exhaustion."
+        "physical health: illness, fatigue, sleep, hygiene, nutrition, "
+        "physiological condition, exhaustion."
     ),
 }
 
@@ -500,43 +518,102 @@ MODEL_NOTES = {
         "Gemini 4 Hydrogen — fast model (free tier available) for high-throughput classification.",
 
     "gemini-3.5-flash-lite":
-        "Fast Flash-Lite model for high-throughput classification.",
+        "Fast Flash-Lite model for high-throughput classification. Recommended (cheapest).",
 
     "gemini-3.1-flash-lite":
-        "Fast and efficient Flash-Lite model for classification.",
+        "Fast and efficient Flash-Lite model for classification. Recommended (cheapest).",
 
     "gemini-2.5-flash-lite":
-        "Lightweight Flash-Lite model suitable for fast classification.",
+        "Lightweight Flash-Lite model suitable for fast classification. Recommended (cheapest).",
 
     "gemini-3.5-flash":
-        "More capable general Flash model.",
+        "More capable general Flash model. More expensive; usually unnecessary for short-phrase classification.",
 
     "gemini-3.6-flash":
-        "Higher-capability Flash model when available to the API key.",
+        "Higher-capability Flash model. More expensive; usually unnecessary for short-phrase classification.",
 
     "gemma-4-26b-a4b-it":
         "Gemma model for classification.",
 
     "gemma-4-31b-it":
-        "Gemma model for classification.",
+        "Gemma model for classification. Larger model; usually unnecessary for this task.",
 }
 
 
 # ============================================================
-# 8. STRUCTURED OUTPUT
+# 8. TOKEN-OPTIMIZED AI CLASSIFICATION
+#
+# Optimizations in this section:
+#  1. Short definitions, 1-letter category codes, short JSON keys.
+#  2. Persistent per-answer cache (disk + session export/import).
+#  4. PF + SF + PR answers go through ONE shared call stream, so
+#     the system instruction is paid once per batch (not 3x).
+#  5. On errors the batch is split in half instead of repeating
+#     the whole batch; rows missing from a response are
+#     re-requested on their own.
+#  6. max_output_tokens guard + configurable thinking level.
+#  8. Optional dictionary pre-filter for unambiguous one-word
+#     answers (off by default).
+#  9. "Complete missing only" support + visible error reporting.
 # ============================================================
 
-def build_classification_models(allowed_short_names):
+# Bump this when the prompt/schema changes so old cached answers
+# are not reused with a different classification logic.
+PROMPT_VERSION = "v2-compact"
 
-    allowed = tuple(allowed_short_names) + ("None",)
+CACHE_PATH = "classification_cache.json"
+
+# Thinking level for gemini-4* models. Try "minimal" if your
+# google-genai version / model accepts it (even fewer tokens).
+THINKING_LEVEL = "low"
+
+# Output token guard: base + per_row * rows, capped.
+OUTPUT_TOKEN_BASE = 1500
+OUTPUT_TOKENS_PER_ROW = 150
+OUTPUT_TOKEN_CAP = 8192
+
+MAX_RETRIES = 2
+
+# A dictionary root must have at least this many characters
+# to be trusted by the offline pre-filter (avoids "tek", "art", "rok" ...).
+PREFILTER_MIN_ROOT_LEN = 4
+
+FATAL_MARKERS = (
+    "api key not valid",
+    "api_key_invalid",
+    "permission_denied",
+    "unauthenticated",
+    "not_found",
+    "is not found",
+)
+
+TRANSIENT_MARKERS = (
+    "429",
+    "resource_exhausted",
+    "quota",
+    "rate limit",
+    "503",
+    "unavailable",
+    "overloaded",
+    "deadline",
+)
+
+
+class FatalAPIError(Exception):
+    pass
+
+
+def build_classification_models(allowed_codes):
+
+    allowed = tuple(allowed_codes) + ("N",)
 
     class ClassifiedItem(BaseModel):
-        phrase: str
-        category: Literal[allowed]
+        p: str
+        c: Literal[allowed]
 
     class RowClassification(BaseModel):
-        row_id: int
-        items: List[ClassifiedItem]
+        r: str
+        i: List[ClassifiedItem]
 
     class BatchClassification(BaseModel):
         rows: List[RowClassification]
@@ -551,38 +628,18 @@ def build_classification_models(allowed_short_names):
 def build_system_instruction(allowed_short_names):
 
     defs_text = "\n".join(
-        f"- {CATEGORY_SHORT[full]}: {CATEGORY_DEFINITIONS[full]}"
+        f"{FULL_TO_CODE[full]}: {CATEGORY_DEFINITIONS[full]}"
         for full in CATEGORIES_MAP.keys()
         if CATEGORY_SHORT[full] in allowed_short_names
     )
 
-    return f"""
-You are an expert in classifying responses in a study on stress
-among public servants (Petrič methodology, 2025).
-
-For each row of text, identify individual meaningful
-expressions/phrases that represent an opinion, stressor, positive
-factor, or suggestion.
-
-There may be several expressions in one row, separated by commas,
-semicolons, conjunctions, or other natural language structures.
-
-Classify each recognized expression into EXACTLY ONE of the following
-scientific units:
-
+    return f"""Classify survey answers from a study on stress among public servants (Petrič, 2025).
+Input lines look like [ID] text. ID is e.g. PF:12 (PF=positive, SF=stress, PR=suggestion). Ignore the role when classifying; return ID unchanged.
+For each line extract EVERY meaningful phrase (opinion, stressor, positive factor, suggestion) in the original language (do not translate; keep č š ž).
+Give each phrase exactly one code:
 {defs_text}
-
-If an expression does not belong to any of the units above or is too
-general/meaningless, assign the category "None".
-
-Return the expressions in the original language of the text.
-Do not translate them.
-
-Be exhaustive and include all meaningful expressions in the row,
-not just one.
-
-Preserve Slovenian characters such as č, š and ž exactly as they occur.
-"""
+N: none / too general / meaningless.
+Output JSON: rows[{{r:ID, i:[{{p:phrase, c:code}}]}}]. Include every input line, with i=[] if nothing."""
 
 
 @st.cache_resource(show_spinner=False)
@@ -591,29 +648,146 @@ def get_client(api_key):
     return genai.Client(api_key=api_key)
 
 
-def classify_batch_with_ai(
+# ------------------------------------------------------------
+# PERSISTENT PER-ANSWER CACHE
+#
+# Key  = hash(prompt version + model + units + normalized text)
+# Value = [[phrase, full category name], ...]  (can be empty)
+#
+# The store lives in memory (shared by the Streamlit process)
+# and is mirrored to CACHE_PATH on disk. On Streamlit Cloud the
+# disk is not permanent, so use the export/import buttons to
+# carry the cache between deployments.
+# ------------------------------------------------------------
+
+@st.cache_resource(show_spinner=False)
+def get_cache_store():
+
+    store = {}
+
+    if os.path.exists(CACHE_PATH):
+
+        try:
+
+            with open(
+                CACHE_PATH,
+                encoding="utf-8"
+            ) as f:
+
+                data = json.load(f)
+
+            if isinstance(data, dict):
+                store.update(data)
+
+        except Exception:
+            pass
+
+    return store
+
+
+def save_cache_store(store):
+
+    try:
+
+        tmp_path = CACHE_PATH + ".tmp"
+
+        with open(
+            tmp_path,
+            "w",
+            encoding="utf-8"
+        ) as f:
+
+            json.dump(
+                store,
+                f,
+                ensure_ascii=False
+            )
+
+        os.replace(
+            tmp_path,
+            CACHE_PATH
+        )
+
+    except Exception:
+        pass
+
+
+def make_cache_key(
+    model_name,
+    allowed_short_names,
+    text
+):
+
+    normalized = " ".join(
+        str(text).split()
+    ).lower()
+
+    raw = (
+        f"{PROMPT_VERSION}|{model_name}|"
+        f"{','.join(sorted(allowed_short_names))}|"
+        f"{normalized}"
+    )
+
+    return hashlib.sha256(
+        raw.encode("utf-8")
+    ).hexdigest()
+
+
+def session_cache_keys():
+
+    # Keys used/added in THIS session. Export and clear only touch
+    # these, so one user never sees another user's phrases.
+    return st.session_state.setdefault(
+        "cache_keys_used",
+        set()
+    )
+
+
+def valid_cache_entry(value):
+
+    if not isinstance(value, list):
+        return False
+
+    for item in value:
+
+        if (
+            not isinstance(item, (list, tuple))
+            or len(item) != 2
+            or not isinstance(item[0], str)
+            or item[1] not in CATEGORIES_MAP
+        ):
+            return False
+
+    return True
+
+
+# ------------------------------------------------------------
+# MODEL CALL (single attempt) + RESILIENT WRAPPER
+# ------------------------------------------------------------
+
+def _call_model(
     client,
     model_name,
     rows,
-    allowed_short_names,
-    row_class_model,
-    batch_class_model,
-    max_retries=3
+    ctx
 ):
 
-    system_instruction = build_system_instruction(
-        allowed_short_names
-    )
-
     payload = "\n".join(
-        f"[{rid}] {text}"
+        f"[{rid}] {' '.join(text.split())}"
         for rid, text in rows
     )
 
+    max_tokens = min(
+        OUTPUT_TOKEN_CAP,
+        OUTPUT_TOKEN_BASE
+        + OUTPUT_TOKENS_PER_ROW * len(rows)
+    )
+
     base_kwargs = dict(
-        system_instruction=system_instruction,
+        system_instruction=ctx["system_instruction"],
         response_mime_type="application/json",
-        response_schema=batch_class_model,
+        response_schema=ctx["batch_model"],
+        max_output_tokens=max_tokens,
     )
 
     if model_name.startswith("gemini-4"):
@@ -623,14 +797,13 @@ def classify_batch_with_ai(
             config = types.GenerateContentConfig(
                 **base_kwargs,
                 thinking_config=types.ThinkingConfig(
-                    thinking_level="low"
+                    thinking_level=THINKING_LEVEL
                 ),
             )
 
         except Exception:
 
-            # Stara različica knjižnice google-genai:
-            # thinking_level ni podprt, zato ga preskočimo.
+            # Older google-genai: thinking_level not supported.
             config = types.GenerateContentConfig(
                 **base_kwargs
             )
@@ -642,74 +815,182 @@ def classify_batch_with_ai(
             temperature=0.1,
         )
 
-    last_err = None
+    response = client.models.generate_content(
+        model=model_name,
+        contents=payload,
+        config=config,
+    )
+
+    usage = getattr(
+        response,
+        "usage_metadata",
+        None
+    )
+
+    if usage is not None:
+
+        ctx["usage"]["in"] += (
+            getattr(usage, "prompt_token_count", 0) or 0
+        )
+
+        ctx["usage"]["out"] += (
+            (getattr(usage, "candidates_token_count", 0) or 0)
+            + (getattr(usage, "thoughts_token_count", 0) or 0)
+        )
+
+    raw = response.text
+
+    if not raw:
+        raise ValueError("Empty model response")
+
+    raw = re.sub(
+        r"^```json|```$",
+        "",
+        raw.strip(),
+        flags=re.MULTILINE
+    ).strip()
+
+    data = json.loads(raw)
+
+    parsed = {}
+
+    for row in data.get("rows", []):
+
+        rid = str(
+            row.get("r", "")
+        ).strip().strip("[]")
+
+        if not rid:
+            continue
+
+        items = []
+
+        for item in row.get("i", []):
+
+            code = item.get("c")
+
+            phrase = str(
+                item.get("p", "")
+            ).strip()
+
+            if (
+                not phrase
+                or code == "N"
+                or code not in CODE_TO_FULL
+                or code not in ctx["allowed_codes"]
+            ):
+                continue
+
+            items.append(
+                (
+                    phrase.lower(),
+                    CODE_TO_FULL[code]
+                )
+            )
+
+        parsed[rid] = items
+
+    return parsed
+
+
+def classify_rows_resilient(
+    client,
+    model_name,
+    rows,
+    ctx,
+    max_retries=MAX_RETRIES
+):
+
+    """
+    Returns {row_id: items} ONLY for rows that the model actually
+    answered. Rows that are missing from a response are asked
+    again on their own; on a hard error the batch is split in half
+    instead of repeating the whole thing.
+    """
+
+    answered = {}
+
+    pending = list(rows)
 
     for attempt in range(max_retries):
 
+        if not pending:
+            break
+
         try:
 
-            response = client.models.generate_content(
-                model=model_name,
-                contents=payload,
-                config=config,
+            parsed = _call_model(
+                client,
+                model_name,
+                pending,
+                ctx
             )
 
-            raw = response.text
+        except FatalAPIError:
 
-            raw = re.sub(
-                r"^```json|```$",
-                "",
-                raw.strip(),
-                flags=re.MULTILINE
-            ).strip()
-
-            data = json.loads(raw)
-
-            result = defaultdict(list)
-
-            for row in data.get("rows", []):
-
-                rid = row["row_id"]
-
-                for item in row.get("items", []):
-
-                    cat_short = item.get("category")
-
-                    phrase = item.get(
-                        "phrase",
-                        ""
-                    ).strip()
-
-                    if (
-                        not phrase
-                        or cat_short == "None"
-                        or cat_short not in SHORT_TO_FULL
-                    ):
-                        continue
-
-                    result[rid].append(
-                        (
-                            phrase.lower(),
-                            SHORT_TO_FULL[cat_short]
-                        )
-                    )
-
-            return result
+            raise
 
         except Exception as e:
 
-            last_err = e
+            msg = str(e).lower()
 
-            time.sleep(
-                1.5 * (attempt + 1)
-            )
+            if any(m in msg for m in FATAL_MARKERS):
 
-    st.warning(
-        f"Error when calling the AI model after "
-        f"{max_retries} attempts: {last_err}"
-    )
+                raise FatalAPIError(str(e))
 
-    return {}
+            if any(m in msg for m in TRANSIENT_MARKERS):
+
+                # Rate limit / overload: wait, do not split.
+                time.sleep(5 * (attempt + 1))
+
+                continue
+
+            if len(pending) > 1:
+
+                mid = len(pending) // 2
+
+                answered.update(
+                    classify_rows_resilient(
+                        client,
+                        model_name,
+                        pending[:mid],
+                        ctx,
+                        max_retries
+                    )
+                )
+
+                answered.update(
+                    classify_rows_resilient(
+                        client,
+                        model_name,
+                        pending[mid:],
+                        ctx,
+                        max_retries
+                    )
+                )
+
+                return answered
+
+            time.sleep(1.5 * (attempt + 1))
+
+            continue
+
+        pending_ids = {
+            rid for rid, _ in pending
+        }
+
+        for rid, items in parsed.items():
+
+            if rid in pending_ids:
+                answered[rid] = items
+
+        pending = [
+            (rid, text)
+            for rid, text in pending
+            if rid not in answered
+        ]
+
+    return answered
 
 
 def chunk_list(lst, size):
@@ -786,53 +1067,138 @@ def adaptive_chunk_rows(
         yield batch
 
 
-def run_ai_classification(
+def run_ai_classification_merged(
     client,
     model_name,
     df,
-    col,
+    role_cols,
     allowed_short_names,
     batch_size,
     progress_label,
-    adaptive=True
+    adaptive=True,
+    hybrid_prefilter=False,
+    ignore_cache=False
 ):
 
-    if col not in df.columns:
+    """
+    Classifies PF, SF and PR answers in ONE shared stream of
+    batches. Returns:
 
-        raise ValueError(
-            f"Selected column '{col}' does not exist in the dataset."
-        )
+        results   {"PF:12": [(phrase, category), ...], ...}
+        missing   {"PF": n, "SF": n, "PR": n}
+        stats     {"cache": n, "prefilter": n, "api": n}
+        usage     {"in": tokens, "out": tokens}
+    """
 
     if batch_size <= 0:
         batch_size = 1
 
+    for role, col in role_cols:
+
+        if col not in df.columns:
+
+            raise ValueError(
+                f"Selected column '{col}' does not exist "
+                f"in the dataset."
+            )
+
+    allowed_codes = {
+        FULL_TO_CODE[SHORT_TO_FULL[s]]
+        for s in allowed_short_names
+    }
+
     (
-        row_class_model,
+        _,
         _,
         batch_class_model
     ) = build_classification_models(
-        allowed_short_names
+        sorted(allowed_codes)
     )
 
-    rows_text = [
-        (i, str(v))
-        for i, v in df[col].dropna().items()
-    ]
+    ctx = {
+        "system_instruction": build_system_instruction(
+            allowed_short_names
+        ),
+        "batch_model": batch_class_model,
+        "allowed_codes": allowed_codes,
+        "usage": {"in": 0, "out": 0}
+    }
 
-    classified = []
-    per_row_categories = []
-    per_row_items = []
+    store = get_cache_store()
 
-    progress = st.progress(
-        0.0,
-        text=progress_label
-    )
+    used_keys = session_cache_keys()
+
+    results = {}
+
+    pending = []
+
+    rid_to_key = {}
+
+    rid_to_role = {}
+
+    stats = Counter()
+
+    for role, col in role_cols:
+
+        for idx, value in df[col].dropna().items():
+
+            text = str(value)
+
+            rid = f"{role}:{idx}"
+
+            rid_to_role[rid] = role
+
+            # --- optional dictionary pre-filter --------------
+            if hybrid_prefilter:
+
+                pre_items = prefilter_offline(
+                    text,
+                    allowed_short_names
+                )
+
+                if pre_items is not None:
+
+                    results[rid] = pre_items
+
+                    stats["prefilter"] += 1
+
+                    continue
+
+            # --- cache lookup --------------------------------
+            ckey = make_cache_key(
+                model_name,
+                allowed_short_names,
+                text
+            )
+
+            if (
+                not ignore_cache
+                and ckey in store
+                and valid_cache_entry(store[ckey])
+            ):
+
+                results[rid] = [
+                    (p, c)
+                    for p, c in store[ckey]
+                ]
+
+                used_keys.add(ckey)
+
+                stats["cache"] += 1
+
+                continue
+
+            pending.append(
+                (rid, text)
+            )
+
+            rid_to_key[rid] = ckey
 
     if adaptive:
 
         batches = list(
             adaptive_chunk_rows(
-                rows_text,
+                pending,
                 batch_size
             )
         )
@@ -841,50 +1207,95 @@ def run_ai_classification(
 
         batches = list(
             chunk_list(
-                rows_text,
+                pending,
                 batch_size
             )
         )
 
-    for b_i, batch in enumerate(batches):
+    consecutive_failures = 0
 
-        result = classify_batch_with_ai(
-            client,
-            model_name,
-            batch,
-            allowed_short_names,
-            row_class_model,
-            batch_class_model
-        )
+    if batches:
 
-        for rid, _ in batch:
-
-            items = result.get(
-                rid,
-                []
-            )
-
-            classified.extend(items)
-
-            per_row_categories.append(
-                [c for _, c in items]
-            )
-
-            per_row_items.append(
-                items
-            )
-
-        progress.progress(
-            (b_i + 1) / max(len(batches), 1),
+        progress = st.progress(
+            0.0,
             text=progress_label
         )
 
-    progress.empty()
+        try:
+
+            for b_i, batch in enumerate(batches):
+
+                try:
+
+                    answered = classify_rows_resilient(
+                        client,
+                        model_name,
+                        batch,
+                        ctx
+                    )
+
+                except FatalAPIError as e:
+
+                    st.error(
+                        f"Classification stopped: {e}"
+                    )
+
+                    break
+
+                for rid, items in answered.items():
+
+                    results[rid] = items
+
+                    ckey = rid_to_key[rid]
+
+                    store[ckey] = [
+                        [p, c]
+                        for p, c in items
+                    ]
+
+                    used_keys.add(ckey)
+
+                    stats["api"] += 1
+
+                if answered:
+                    consecutive_failures = 0
+                else:
+                    consecutive_failures += 1
+
+                if consecutive_failures >= 3:
+
+                    st.error(
+                        "Three batches in a row failed "
+                        "(rate limit, quota or network). "
+                        "Stopping to avoid wasted calls. "
+                        "Use 'Complete missing only' later."
+                    )
+
+                    break
+
+                progress.progress(
+                    (b_i + 1) / max(len(batches), 1),
+                    text=progress_label
+                )
+
+        finally:
+
+            save_cache_store(store)
+
+            progress.empty()
+
+    missing = Counter()
+
+    for rid, _ in pending:
+
+        if rid not in results:
+            missing[rid_to_role[rid]] += 1
 
     return (
-        classified,
-        per_row_categories,
-        per_row_items
+        results,
+        dict(missing),
+        dict(stats),
+        ctx["usage"]
     )
 
 
@@ -916,7 +1327,7 @@ def clean_and_tokenize(text):
     ]
 
 
-def classify_word_single(
+def classify_word_with_root(
     word,
     allowed_short_names
 ):
@@ -945,9 +1356,59 @@ def classify_word_single(
                 word,
                 flags=re.IGNORECASE
             ):
-                return cat
+                return cat, koren
 
-    return None
+    return None, None
+
+
+def classify_word_single(
+    word,
+    allowed_short_names
+):
+
+    cat, _ = classify_word_with_root(
+        word,
+        allowed_short_names
+    )
+
+    return cat
+
+
+def prefilter_offline(
+    text,
+    allowed_short_names
+):
+
+    """
+    Optional hybrid pre-filter. Returns a list of items if the
+    answer can be classified safely WITHOUT the AI model, or None
+    if the answer must go to the model.
+
+    Safe cases:
+      - the answer has no letters at all ("/", "-", "...") -> []
+      - the answer is a single meaningful word that matches a
+        dictionary root of at least PREFILTER_MIN_ROOT_LEN chars.
+    """
+
+    if not re.search(r"[^\W\d_]", text):
+        return []
+
+    tokens = clean_and_tokenize(text)
+
+    if len(tokens) != 1 or len(text.split()) > 2:
+        return None
+
+    cat, root = classify_word_with_root(
+        tokens[0],
+        allowed_short_names
+    )
+
+    if cat is None or len(root) < PREFILTER_MIN_ROOT_LEN:
+        return None
+
+    return [
+        (tokens[0], cat)
+    ]
 
 
 def run_offline_classification(
@@ -2367,7 +2828,11 @@ p {{
 # 15b. CLASSIFICATION RUNNER
 #
 # This is the ONLY place where the AI model is called.
-# It runs exclusively after a click on the Action button.
+# It runs exclusively after a click on the Action button
+# (or on "Complete missing only").
+#
+# PF, SF and PR answers are sent through ONE shared stream of
+# batches, so the system instruction is paid once per batch.
 # ============================================================
 
 def build_analysis(
@@ -2380,32 +2845,30 @@ def build_analysis(
     col_pr,
     included_shorts,
     batch_size,
-    adaptive_batching
+    adaptive_batching,
+    hybrid_prefilter=False,
+    ignore_cache=False
 ):
 
     analysis = {}
 
     roles = [
-        (
-            "PF",
-            col_pf,
-            "🔵 Classifying positive factors ..."
-        ),
-        (
-            "SF",
-            col_sf,
-            "🔴 Classifying stress-related factors ..."
-        ),
-        (
-            "PR",
-            col_pr,
-            "🟢 Classifying suggestions ..."
-        )
+        ("PF", col_pf),
+        ("SF", col_sf),
+        ("PR", col_pr)
     ]
 
     use_ai = classification_mode.startswith("AI")
 
-    client = None
+    meta = {
+        "stats": {},
+        "missing": {},
+        "missing_total": 0,
+        "tokens_in": 0,
+        "tokens_out": 0
+    }
+
+    results = {}
 
     if use_ai:
 
@@ -2423,28 +2886,75 @@ def build_analysis(
 
             return None
 
-    for role, col, label in roles:
-
         try:
 
-            if use_ai:
+            (
+                results,
+                missing,
+                stats,
+                usage
+            ) = run_ai_classification_merged(
+                client,
+                model_name,
+                df,
+                roles,
+                included_shorts,
+                batch_size,
+                "🤖 Classifying answers (positive + stress + suggestions) ...",
+                adaptive_batching,
+                hybrid_prefilter,
+                ignore_cache
+            )
 
-                (
-                    cls,
-                    per_row,
-                    per_row_items
-                ) = run_ai_classification(
-                    client,
-                    model_name,
-                    df,
-                    col,
-                    included_shorts,
-                    batch_size,
-                    label,
-                    adaptive_batching
+        except Exception as e:
+
+            st.error(
+                f"Classification error: {e}"
+            )
+
+            return None
+
+        meta["stats"] = stats
+        meta["missing"] = missing
+        meta["missing_total"] = sum(
+            missing.values()
+        )
+        meta["tokens_in"] = usage["in"]
+        meta["tokens_out"] = usage["out"]
+
+    for role, col in roles:
+
+        if use_ai:
+
+            cls = []
+            per_row = []
+            per_row_items = []
+
+            non_empty_index = [
+                i
+                for i, _ in df[col].dropna().items()
+            ]
+
+            for idx in non_empty_index:
+
+                items = results.get(
+                    f"{role}:{idx}",
+                    []
                 )
 
-            else:
+                cls.extend(items)
+
+                per_row.append(
+                    [c for _, c in items]
+                )
+
+                per_row_items.append(
+                    items
+                )
+
+        else:
+
+            try:
 
                 (
                     cls,
@@ -2456,26 +2966,26 @@ def build_analysis(
                     included_shorts
                 )
 
-        except Exception as e:
+            except Exception as e:
 
-            st.error(
-                f"Classification error for {role}: {e}"
-            )
+                st.error(
+                    f"Classification error for {role}: {e}"
+                )
 
-            cls = []
-            per_row = []
-            per_row_items = []
+                cls = []
+                per_row = []
+                per_row_items = []
+
+            non_empty_index = [
+                i
+                for i, _ in df[col].dropna().items()
+            ]
 
         # ----------------------------------------------------
         # Preserve original dataframe row IDs for network
         # ----------------------------------------------------
 
         items_by_original_row = {}
-
-        non_empty_index = [
-            i
-            for i, _ in df[col].dropna().items()
-        ]
 
         for index, items in zip(
             non_empty_index,
@@ -2494,6 +3004,8 @@ def build_analysis(
                 items_by_original_row,
             "col_name": col
         }
+
+    analysis["_meta"] = meta
 
     return analysis
 
@@ -2621,6 +3133,8 @@ def main():
             model_name = None
             batch_size = 20
             adaptive_batching = True
+            hybrid_prefilter = False
+            ignore_cache = False
 
             if classification_mode.startswith("AI"):
 
@@ -2680,6 +3194,137 @@ def main():
                     )
 
                     batch_size = 1
+
+                hybrid_prefilter = st.checkbox(
+                    "Hybrid: dictionary pre-filter for one-word answers",
+                    value=False,
+                    help=(
+                        "Unambiguous one-word answers (dictionary root of "
+                        "4+ characters) and answers without letters are "
+                        "classified offline and never sent to the model. "
+                        "Saves tokens but can reduce accuracy."
+                    )
+                )
+
+                ignore_cache = st.checkbox(
+                    "Ignore stored cache (re-classify everything)",
+                    value=False,
+                    help=(
+                        "By default, answers that were already classified "
+                        "with the same model and units are reused for free. "
+                        "Tick this only to force a completely fresh run."
+                    )
+                )
+
+                with st.expander("💾 Classification cache"):
+
+                    cache_store = get_cache_store()
+
+                    used_keys = session_cache_keys()
+
+                    st.caption(
+                        f"Answers stored/used in this session: "
+                        f"{len(used_keys)}. "
+                        "Export the cache to reuse it after the server "
+                        "restarts (disk is not permanent on Streamlit Cloud)."
+                    )
+
+                    export_data = json.dumps(
+                        {
+                            k: cache_store[k]
+                            for k in used_keys
+                            if k in cache_store
+                        },
+                        ensure_ascii=False
+                    ).encode("utf-8")
+
+                    st.download_button(
+                        "⬇️ Export cache (JSON)",
+                        data=export_data,
+                        file_name="classification_cache_export.json",
+                        mime="application/json",
+                        use_container_width=True,
+                        disabled=(len(used_keys) == 0)
+                    )
+
+                    cache_upload = st.file_uploader(
+                        "Import cache (JSON)",
+                        type=["json"],
+                        key="cache_upload"
+                    )
+
+                    if cache_upload is not None:
+
+                        import_sig = (
+                            f"{cache_upload.name}_"
+                            f"{cache_upload.size}"
+                        )
+
+                        if (
+                            st.session_state.get(
+                                "cache_import_sig"
+                            ) != import_sig
+                        ):
+
+                            try:
+
+                                imported = json.loads(
+                                    cache_upload.getvalue()
+                                    .decode("utf-8")
+                                )
+
+                                added = 0
+
+                                if isinstance(imported, dict):
+
+                                    for k, v in imported.items():
+
+                                        if valid_cache_entry(v):
+
+                                            cache_store[k] = v
+
+                                            used_keys.add(k)
+
+                                            added += 1
+
+                                    save_cache_store(
+                                        cache_store
+                                    )
+
+                                st.session_state[
+                                    "cache_import_sig"
+                                ] = import_sig
+
+                                st.success(
+                                    f"Imported {added} cached answers."
+                                )
+
+                            except Exception as e:
+
+                                st.error(
+                                    f"Could not import cache: {e}"
+                                )
+
+                    if st.button(
+                        "🧹 Clear cache of this session",
+                        use_container_width=True,
+                        disabled=(len(used_keys) == 0)
+                    ):
+
+                        for k in list(used_keys):
+
+                            cache_store.pop(
+                                k,
+                                None
+                            )
+
+                        used_keys.clear()
+
+                        save_cache_store(
+                            cache_store
+                        )
+
+                        st.rerun()
 
             st.divider()
 
@@ -2882,8 +3527,10 @@ def main():
                     "analysis_triggered"
                 ] = True
 
-                # A click on Action always forces a fresh
-                # classification (stored results are dropped).
+                # A click on Action drops the stored analysis and
+                # classifies again. Answers already in the cache
+                # are reused for free; only new/changed answers
+                # are sent to the model.
                 st.session_state.pop(
                     "analysis_cache",
                     None
@@ -3055,7 +3702,8 @@ def main():
         col_pr,
         tuple(included_shorts),
         batch_size,
-        adaptive_batching
+        adaptive_batching,
+        hybrid_prefilter
     )
 
     cached = st.session_state.get(
@@ -3086,6 +3734,18 @@ def main():
 
     else:
 
+        # "Complete missing only" always uses the cache, even if
+        # "Ignore stored cache" is ticked.
+        complete_missing_once = st.session_state.pop(
+            "complete_missing_once",
+            False
+        )
+
+        ignore_cache_effective = (
+            ignore_cache
+            and not complete_missing_once
+        )
+
         analysis = build_analysis(
             df,
             classification_mode,
@@ -3096,7 +3756,9 @@ def main():
             col_pr,
             included_shorts,
             batch_size,
-            adaptive_batching
+            adaptive_batching,
+            hybrid_prefilter,
+            ignore_cache_effective
         )
 
         if analysis is None:
@@ -3112,6 +3774,54 @@ def main():
     # Mode and model that were actually used for the results
     run_mode = run_settings[0]
     run_model = run_settings[1]
+
+    # --------------------------------------------------------
+    # MISSING ANSWERS (API errors / limits) + token statistics
+    # --------------------------------------------------------
+
+    meta = analysis.get(
+        "_meta",
+        {}
+    )
+
+    missing_total = meta.get(
+        "missing_total",
+        0
+    )
+
+    if missing_total > 0:
+
+        missing_detail = ", ".join(
+            f"{role}: {n}"
+            for role, n in meta.get(
+                "missing",
+                {}
+            ).items()
+        )
+
+        st.warning(
+            f"⚠️ {missing_total} answers were NOT classified "
+            f"({missing_detail}) because of API errors or limits. "
+            "The results below are incomplete. Click the button "
+            "to classify only the missing answers "
+            "(already classified answers are reused from the cache)."
+        )
+
+        if st.button(
+            "🔁 Complete missing only",
+            use_container_width=True
+        ):
+
+            st.session_state[
+                "complete_missing_once"
+            ] = True
+
+            st.session_state.pop(
+                "analysis_cache",
+                None
+            )
+
+            st.rerun()
 
     # ========================================================
     # GLOBAL CALCULATION
@@ -3191,6 +3901,21 @@ def main():
         f"Results computed with: "
         f"{run_model or 'Offline dictionary'}"
     )
+
+    stats = meta.get(
+        "stats",
+        {}
+    )
+
+    if stats or meta.get("tokens_in") or meta.get("tokens_out"):
+
+        st.caption(
+            f"Last run — answers from API: {stats.get('api', 0)} · "
+            f"from cache: {stats.get('cache', 0)} · "
+            f"from dictionary pre-filter: {stats.get('prefilter', 0)} · "
+            f"tokens in/out: {meta.get('tokens_in', 0)} / "
+            f"{meta.get('tokens_out', 0)}"
+        )
 
     # ========================================================
     # BREAKDOWN BY UNIT
